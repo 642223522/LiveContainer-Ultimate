@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Clones exact LiveContainer/SideStore@6c257acf + submodules (SideSign@752d1ef6)
-# and applies our source-level memory entitlement retention & tiered fallback patches.
+# and applies our source-level memory entitlement retention & tiered fallback patches,
+# plus the custom remove-sources-tabs patch (built-in SideStore keeps only My Apps + Settings).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_DIR="${1:-SideStore-patched}"
@@ -55,6 +56,10 @@ git -C "$TARGET_DIR" apply "$SCRIPT_DIR/sidestore-044bd72a-refreshall-deeplink.p
 echo "==> Applying SideStore zh-Hans SwiftUI localization helper patch"
 git -C "$TARGET_DIR" apply --check "$SCRIPT_DIR/sidestore-044bd72a-zh-hans-swiftui.patch"
 git -C "$TARGET_DIR" apply "$SCRIPT_DIR/sidestore-044bd72a-zh-hans-swiftui.patch"
+
+echo "==> Applying SideStore remove-sources-tabs patch (custom: keep only My Apps + Settings)"
+git -C "$TARGET_DIR" apply --check "$SCRIPT_DIR/sidestore-6c257acf-remove-sources-tabs.patch"
+git -C "$TARGET_DIR" apply "$SCRIPT_DIR/sidestore-6c257acf-remove-sources-tabs.patch"
 
 echo "==> Verifying applied diffs"
 git -C "$TARGET_DIR/Dependencies/SideSign" diff --stat
