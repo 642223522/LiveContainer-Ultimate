@@ -47,6 +47,11 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>livecontainer</string>
+				<!-- Custom: take over SideStore/StikDebug/StikJIT scheme calls and
+				     route them to the embedded guests (see LCAppListView.handleURL). -->
+				<string>sidestore</string>
+				<string>stikdebug</string>
+				<string>stikjit</string>
 			</array>
 		</dict>
 	</array>
