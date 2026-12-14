@@ -130,7 +130,8 @@ struct MultitaskAppWindow: View {
     @Environment(\.openWindow) var openWindow
     @AppStorage("LCMultitaskMode", store: LCUtils.appGroupUserDefault) var multitaskMode: MultitaskMode = .virtualWindow
     @AppStorage("LCSkipTerminatedScreen", store: LCUtils.appGroupUserDefault) var skipTerminatedScreen = false
-    @AppStorage("LCBackgroundKeepAliveEnabled", store: LCUtils.appGroupUserDefault) var keepAliveEnabled = false
+    @AppStorage("LCBackgroundAutoRestartEnabled", store: LCUtils.appGroupUserDefault) var backgroundAutoRestart = true
+    @AppStorage("LCCrashAutoReconnectEnabled", store: LCUtils.appGroupUserDefault) var crashAutoReconnect = true
     let pub = NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)
     init(id: String) {
         guard let appInfo = MultitaskWindowManager.appDict[id] else {
@@ -166,7 +167,7 @@ struct MultitaskAppWindow: View {
                 }
             }
             
-        } else if (skipTerminatedScreen || keepAliveEnabled) && isVirtualWindowMode, appInfo != nil {
+        } else if (skipTerminatedScreen || backgroundAutoRestart || crashAutoReconnect) && isVirtualWindowMode, appInfo != nil {
             Color.clear
                 .ignoresSafeArea(.all, edges: .all)
                 .onAppear {
@@ -237,21 +238,26 @@ class MultitaskRelaunchManager: NSObject {
     private static var relaunchHistory: [String: [Date]] = [:]
     private static let pendingLock = NSLock()
 
-    // Custom: background keep-alive being on also enables auto-restart of a
-    // guest the system killed, without needing the two separate toggles.
-    static var isAutoRestartEnabled: Bool {
+    // Custom: independent toggles in the 后台与显示 settings page, both
+    // default on (unset means on). Background-killed guests are gated by
+    // LCBackgroundAutoRestartEnabled; guests that exit while the host is in
+    // foreground (crash) by LCCrashAutoReconnectEnabled.
+    static func isAutoRestartEnabled(hostInBackground: Bool) -> Bool {
         let defaults = LCUtils.appGroupUserDefault
-        if defaults.bool(forKey: "LCBackgroundKeepAliveEnabled") {
+        let key = hostInBackground ? "LCBackgroundAutoRestartEnabled" : "LCCrashAutoReconnectEnabled"
+        if defaults.object(forKey: key) == nil {
             return true
         }
-        return defaults.bool(forKey: "LCSkipTerminatedScreen")
-            && defaults.bool(forKey: "LCRestartTerminatedApp")
+        return defaults.bool(forKey: key)
     }
 
     static func scheduleRelaunchIfNeeded(bundleId: String, dataUUID: String, isManualTermination: Bool) {
         let defaults = LCUtils.appGroupUserDefault
         let multitaskMode = MultitaskMode(rawValue: defaults.integer(forKey: "LCMultitaskMode")) ?? .virtualWindow
-        guard isAutoRestartEnabled,
+        let hostInBackground = Thread.isMainThread
+            ? UIApplication.shared.applicationState != .active
+            : true
+        guard isAutoRestartEnabled(hostInBackground: hostInBackground),
               multitaskMode == .virtualWindow,
               !isManualTermination else { return }
 

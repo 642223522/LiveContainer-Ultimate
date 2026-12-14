@@ -152,23 +152,24 @@ struct LCSettingsView: View {
                         Label("本地回环检测与代理共存 / 流量指南".loc, systemImage: "network.badge.shield.half.filled")
                     }
 
-                    Toggle(isOn: Binding(
-                        get: { backgroundKeepAlive.isEnabled },
-                        set: { backgroundKeepAlive.setEnabled($0) }
-                    )) {
+                    // Custom: keep-alive entry expands into the 后台与显示 page.
+                    NavigationLink {
+                        LCLazyNavigationDestination {
+                            LCBackgroundDisplaySettingsView()
+                        }
+                    } label: {
                         VStack(alignment: .leading, spacing: 2) {
-                            Label("后台保活（防杀后台）".loc, systemImage: backgroundKeepAlive.isActive ? "bolt.heart.fill" : "bolt.heart")
+                            Label("后台与显示".loc, systemImage: backgroundKeepAlive.isActive ? "bolt.heart.fill" : "bolt.heart")
                             Text((backgroundKeepAlive.isEnabled
                                   ? (backgroundKeepAlive.isActive
-                                     ? "已开启 · 静音保活运行中（不打断其他 App 音频）"
-                                     : "已开启 · 正在激活后台静音会话")
-                                  : "开启后切出 LiveContainer / 挂机 / 多任务时不易被系统挂起").loc)
+                                     ? "保活已开启 · 静音保活运行中（不打断其他 App 音频）"
+                                     : "保活已开启 · 正在激活后台静音会话")
+                                  : "后台保活防冻结 / 定时关闭 / 自动重启 / 画中画").loc)
                                 .font(.caption)
                                 .foregroundColor(backgroundKeepAlive.isActive ? .green : .secondary)
                         }
                         .padding(.vertical, 2)
                     }
-                    .tint(.green)
                 } header: {
                     Text("Ultimate 性能增强".loc)
                 }
@@ -925,5 +926,88 @@ struct LCSettingsView: View {
                 
             }
         }
+    }
+}
+
+// MARK: - Custom: 后台与显示 settings page (keep-alive suite)
+
+struct LCBackgroundDisplaySettingsView: View {
+    @ObservedObject private var keepAlive = LCBackgroundKeepAliveManager.shared
+    @AppStorage("LCBackgroundAutoRestartEnabled", store: LCUtils.appGroupUserDefault) var backgroundAutoRestart = true
+    @AppStorage("LCCrashAutoReconnectEnabled", store: LCUtils.appGroupUserDefault) var crashAutoReconnect = true
+    @AppStorage("LCAutoEndPiPOnForeground", store: LCUtils.appGroupUserDefault) var autoEndPiPOnForeground = true
+
+    private var statusText: String {
+        if !keepAlive.isEnabled {
+            return "已停".loc
+        }
+        if keepAlive.isSuspendedByAutoOff {
+            return "已定时关闭 · 回前台自动恢复".loc
+        }
+        if keepAlive.isActive {
+            if let deadline = keepAlive.autoOffDeadline {
+                let remaining = max(0, Int(deadline.timeIntervalSinceNow / 60))
+                return String(format: "播放中 · 剩余约 %d 分钟".loc, remaining)
+            }
+            return "播放中".loc
+        }
+        return "正在激活".loc
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: Binding(
+                    get: { keepAlive.isEnabled },
+                    set: { keepAlive.setEnabled($0) }
+                )) {
+                    Label("后台保活防冻结".loc, systemImage: keepAlive.isActive ? "bolt.heart.fill" : "bolt.heart")
+                }
+                .tint(.green)
+
+                Picker(selection: Binding(
+                    get: { keepAlive.autoOffMinutes },
+                    set: { keepAlive.setAutoOffMinutes($0) }
+                )) {
+                    Text("15 分钟".loc).tag(15)
+                    Text("30 分钟".loc).tag(30)
+                    Text("60 分钟".loc).tag(60)
+                    Text("永久".loc).tag(0)
+                } label: {
+                    Label("保活定时关闭".loc, systemImage: "timer")
+                }
+                .disabled(!keepAlive.isEnabled)
+
+                HStack {
+                    Label("当前保活状态".loc, systemImage: "waveform")
+                    Spacer()
+                    TimelineView(.periodic(from: .now, by: 30)) { _ in
+                        Text(statusText)
+                            .foregroundColor(keepAlive.isActive ? .green : .secondary)
+                    }
+                }
+
+                Toggle(isOn: $backgroundAutoRestart) {
+                    Label("后台回收自动重启".loc, systemImage: "arrow.counterclockwise.circle")
+                }
+                .tint(.green)
+
+                Toggle(isOn: $crashAutoReconnect) {
+                    Label("意外闪退自动重连".loc, systemImage: "bolt.horizontal.circle")
+                }
+                .tint(.green)
+
+                Toggle(isOn: $autoEndPiPOnForeground) {
+                    Label("返回前台自动结束画中画".loc, systemImage: "pip.exit")
+                }
+                .tint(.green)
+            } header: {
+                Text("后台与显示".loc)
+            } footer: {
+                Text("开启「保活定时关闭」可在短时切出时保持多任务存活，超时后自动释放省电；开启「后台回收自动重启」后，即便子进程在后台被系统回收，返回前台时也会自动无感重新拉起。".loc)
+            }
+        }
+        .navigationTitle("后台与显示".loc)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

@@ -343,10 +343,14 @@
 }
 
 - (void)appSceneVCAppDidExit:(AppSceneViewController*)vc {
-    // Custom: keep-alive on also skips the terminated screen so the guest
-    // can be auto-restarted by MultitaskRelaunchManager.
-    BOOL skipTerminationScreen = [NSUserDefaults.lcSharedDefaults boolForKey:@"LCSkipTerminatedScreen"]
-        || [NSUserDefaults.lcSharedDefaults boolForKey:@"LCBackgroundKeepAliveEnabled"];
+    // Custom: auto-restart toggles (unset means on) also skip the terminated
+    // screen so MultitaskRelaunchManager can relaunch the guest.
+    NSUserDefaults *sharedDefaults = NSUserDefaults.lcSharedDefaults;
+    BOOL autoRestartOn = ([sharedDefaults objectForKey:@"LCBackgroundAutoRestartEnabled"] == nil
+                            || [sharedDefaults boolForKey:@"LCBackgroundAutoRestartEnabled"])
+        || ([sharedDefaults objectForKey:@"LCCrashAutoReconnectEnabled"] == nil
+            || [sharedDefaults boolForKey:@"LCCrashAutoReconnectEnabled"]);
+    BOOL skipTerminationScreen = [sharedDefaults boolForKey:@"LCSkipTerminatedScreen"] || autoRestartOn;
     BOOL isManual = _isAppTerminationRequested;
     if(isManual || skipTerminationScreen) {
         

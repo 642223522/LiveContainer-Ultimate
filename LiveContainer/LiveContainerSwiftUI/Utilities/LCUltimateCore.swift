@@ -1588,9 +1588,14 @@ struct LCUltimateDiagnosticSnapshot {
 final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
     static let shared = LCBackgroundKeepAliveManager()
     static let defaultsKey = "LCBackgroundKeepAliveEnabled"
+    // Custom: timed auto-off (minutes in background; 0 = never).
+    static let autoOffMinutesKey = "LCBackgroundKeepAliveAutoOffMinutes"
 
     @Published private(set) var isEnabled: Bool
     @Published private(set) var isActive: Bool = false
+    @Published private(set) var autoOffMinutes: Int
+    @Published private(set) var autoOffDeadline: Date?
+    @Published private(set) var isSuspendedByAutoOff: Bool = false
 
     private var player: AVAudioPlayer?
     private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -1599,6 +1604,7 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
 
     private override init() {
         self.isEnabled = LCUtils.appGroupUserDefault.bool(forKey: Self.defaultsKey)
+        self.autoOffMinutes = LCUtils.appGroupUserDefault.integer(forKey: Self.autoOffMinutesKey)
         super.init()
         registerLifecycleObserversIfNeeded()
     }
@@ -1622,6 +1628,9 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
+                // Custom: foreground return resets the timed auto-off.
+                self?.autoOffDeadline = nil
+                self?.isSuspendedByAutoOff = false
                 self?.endSafetyBackgroundTask()
                 self?.ensureActiveIfEnabled()
             }
@@ -1679,7 +1688,16 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
         let timer = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.isEnabled else { return }
-                if self.player?.isPlaying != true {
+                // Custom: timed auto-off expiry suspends playback until the
+                // host next returns to foreground.
+                if let deadline = self.autoOffDeadline, Date.now >= deadline {
+                    self.autoOffDeadline = nil
+                    self.isSuspendedByAutoOff = true
+                    self.player?.stop()
+                    self.isActive = false
+                    return
+                }
+                if !self.isSuspendedByAutoOff, self.player?.isPlaying != true {
                     self.startPlayback()
                 }
             }
@@ -1709,14 +1727,33 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
         LCUtils.appGroupUserDefault.set(enabled, forKey: Self.defaultsKey)
         isEnabled = enabled
         if enabled {
+            isSuspendedByAutoOff = false
+            autoOffDeadline = nil
             startPlayback()
         } else {
+            autoOffDeadline = nil
+            isSuspendedByAutoOff = false
             stopPlayback(deactivateSessionIfAllowed: true)
         }
     }
 
+    // Custom: 0 = never auto-off; otherwise minutes allowed in background.
+    func setAutoOffMinutes(_ minutes: Int) {
+        LCUtils.appGroupUserDefault.set(minutes, forKey: Self.autoOffMinutesKey)
+        autoOffMinutes = minutes
+        if minutes == 0 {
+            autoOffDeadline = nil
+            if isSuspendedByAutoOff {
+                isSuspendedByAutoOff = false
+                ensureActiveIfEnabled()
+            }
+        } else if UIApplication.shared.applicationState == .background, isEnabled, !isSuspendedByAutoOff {
+            autoOffDeadline = Date.now.addingTimeInterval(TimeInterval(minutes * 60))
+        }
+    }
+
     func ensureActiveIfEnabled() {
-        guard isEnabled else { return }
+        guard isEnabled, !isSuspendedByAutoOff else { return }
         if player?.isPlaying != true {
             startPlayback()
         } else if !isActive {
@@ -1728,6 +1765,11 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
         guard isEnabled else { return }
         beginSafetyBackgroundTask()
         ensureActiveIfEnabled()
+        // Custom: start the timed auto-off countdown on background entry.
+        if autoOffMinutes > 0, !isSuspendedByAutoOff {
+            autoOffDeadline = Date.now.addingTimeInterval(TimeInterval(autoOffMinutes * 60))
+            ensureWatchdog()
+        }
     }
 
     private func beginSafetyBackgroundTask() {
@@ -1780,6 +1822,8 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
     }
 
     private func startPlayback() {
+        // Custom: timed auto-off suspension wins over resume paths.
+        guard !isSuspendedByAutoOff else { return }
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])

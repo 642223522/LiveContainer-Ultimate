@@ -58,6 +58,10 @@ static PiPManager* sharedInstance = nil;
                                                  selector:@selector(hostDidEnterBackground)
                                                      name:UIApplicationDidEnterBackgroundNotification
                                                    object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(hostWillEnterForeground)
+                                                     name:UIApplicationWillEnterForegroundNotification
+                                                   object:nil];
     }
     return self;
 }
@@ -93,6 +97,20 @@ static PiPManager* sharedInstance = nil;
     if(frontmost) {
         [self startPiPWithVC:frontmost.appSceneVC];
     }
+}
+
+// Custom: returning to foreground ends PiP and restores the guest window
+// (LCAutoEndPiPOnForeground, unset means on).
+- (void)hostWillEnterForeground {
+    if(!self.isPiP) {
+        return;
+    }
+    NSUserDefaults *defaults = NSUserDefaults.lcSharedDefaults;
+    if([defaults objectForKey:@"LCAutoEndPiPOnForeground"]
+       && ![defaults boolForKey:@"LCAutoEndPiPOnForeground"]) {
+        return;
+    }
+    [self stopPiP];
 }
 
 - (void)startPiPWithVC:(AppSceneViewController*)vc {
