@@ -343,6 +343,11 @@
 }
 
 - (void)appSceneVCAppDidExit:(AppSceneViewController*)vc {
+    // Custom v10 false-exit guard: guest process still alive and nobody
+    // asked to close it — keep the window, do not auto-restart.
+    if(!_isAppTerminationRequested && vc.isAppRunning) {
+        return;
+    }
     // Custom: auto-restart toggles (unset means on) also skip the terminated
     // screen so MultitaskRelaunchManager can relaunch the guest.
     NSUserDefaults *sharedDefaults = NSUserDefaults.lcSharedDefaults;
@@ -365,7 +370,7 @@
         }];
         
         if(skipTerminationScreen) {
-            [MultitaskRelaunchManager scheduleRelaunchIfNeededWithBundleId:self.appSceneVC.bundleId dataUUID:self.dataUUID isManualTermination:isManual];
+            [MultitaskRelaunchManager scheduleRelaunchIfNeededWithBundleId:self.appSceneVC.bundleId dataUUID:self.dataUUID isManualTermination:isManual pid:self.appSceneVC.pid];
         }
     } else {
         UILabel *label = [[UILabel alloc] initWithFrame:self.view.bounds];

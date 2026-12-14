@@ -446,8 +446,16 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     @State private var isNavigationActive = false
     
     @State private var helpPresent = false
-    
+
     @State private var customSortViewPresent = false
+
+    // Custom v10 container home state.
+    @AppStorage("LCContainerViewMode", store: LCUtils.appGroupUserDefault) private var containerViewMode = "grid"
+    @State private var selectedCategory: String? = nil
+    @State private var storePresent = false
+    @State private var categoryManagePresent = false
+    @State private var pendingSourceURL: URL? = nil
+    @ObservedObject private var categoryManager = LCCategoryManager.shared
     
     @EnvironmentObject private var sharedModel : SharedModel
     @EnvironmentObject private var sharedAppSortManager : LCAppSortManager
@@ -474,7 +482,10 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     }
     
     var filteredApps: [LCAppModel] {
-        let apps = sortedApps
+        var apps = sortedApps
+        if let selectedCategory {
+            apps = apps.filter { categoryManager.category(for: $0) == selectedCategory }
+        }
         if searchContext.debouncedQuery.isEmpty {
             return apps
         } else {
@@ -518,88 +529,40 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                             .ignoresSafeArea()
                     }
                 } else {
-                    ScrollView {
-                        NavigationLink(
-                            destination: navigateTo,
-                            isActive: $isNavigationActive,
-                            label: {
-                                EmptyView()
-                        })
-                        .hidden()
-                        
-                        LazyVStack {
-                            ForEach(filteredApps, id: \.self) { app in
-                                LCAppBanner(appModel: app, delegate: self)
-                            }
-                            .transition(.scale)
-                        }
-                        .padding()
-                        .animation(searchContext.isTyping ? nil : .easeInOut, value: filteredApps)
+                    // Custom v10: Gnoix-style container home.
+                    ZStack(alignment: .trailing) {
+                        VStack(spacing: 10) {
+                            containerHeader
+                            categoryChipsRow
+                            ScrollView {
+                                NavigationLink(
+                                    destination: navigateTo,
+                                    isActive: $isNavigationActive,
+                                    label: {
+                                        EmptyView()
+                                })
+                                .hidden()
 
-                        VStack {
-                            if LCUtils.appGroupUserDefault.bool(forKey: "LCStrictHiding") {
-                                if sharedModel.isHiddenAppUnlocked {
-                                    LazyVStack {
-                                        HStack {
-                                            Text("lc.appList.hiddenApps".loc)
-                                                .font(.system(.title2).bold())
-                                            Spacer()
-                                        }
-                                        
-                                        ForEach(filteredHiddenApps, id: \.self) { app in
-                                            LCAppBanner(appModel: app, delegate: self)
-                                        }
-                                        .transition(.scale)
-                                        
-                                    }
-                                    .padding()
-                                    .transition(.opacity)
-                                    .animation(searchContext.isTyping ? nil : .easeInOut, value: filteredHiddenApps)
-                                    
-                                    if sharedModel.hiddenApps.count == 0 {
-                                        Text("lc.appList.hideAppTip".loc)
-                                            .foregroundStyle(.gray)
-                                    }
-                                }
-                            } else if sharedModel.hiddenApps.count > 0 {
-                                LazyVStack {
-                                    HStack {
-                                        Text("lc.appList.hiddenApps".loc)
-                                            .font(.system(.title2).bold())
-                                        Spacer()
-                                    }
-                                    ForEach(filteredHiddenApps, id: \.self) { app in
-                                        if sharedModel.isHiddenAppUnlocked {
-                                            LCAppBanner(appModel: app, delegate: self)
-                                        } else {
-                                            LCAppSkeletonBanner()
-                                        }
-                                    }
-                                    .animation(.easeInOut, value: sharedModel.isHiddenAppUnlocked)
-                                    .onTapGesture {
+                                appsContent
+                                hiddenAppsContent
+
+                                let appCount = sharedModel.isHiddenAppUnlocked ? filteredApps.count + filteredHiddenApps.count : filteredApps.count
+                                Text(appCount > 0 || searchContext.debouncedQuery != "" ? "lc.appList.appCounter %lld".localizeWithFormat(appCount) : (sharedModel.multiLCStatus == 2 ? "lc.appList.convertToSharedToShowInLC2".loc : "lc.appList.installTip".loc))
+                                    .padding(.horizontal)
+                                    .foregroundStyle(.gray)
+                                    .onTapGesture(count: 3) {
                                         Task { await authenticateUser() }
                                     }
+
+                                if sharedModel.multiLCStatus == 2 {
+                                    Text("lc.appList.manageInPrimaryTip".loc).foregroundStyle(.gray).padding()
                                 }
-                                .padding()
-                                .animation(searchContext.isTyping ? nil : .easeInOut, value: filteredHiddenApps)
                             }
-
-                            let appCount = sharedModel.isHiddenAppUnlocked ? filteredApps.count + filteredHiddenApps.count : filteredApps.count
-                            Text(appCount > 0 || searchContext.debouncedQuery != "" ? "lc.appList.appCounter %lld".localizeWithFormat(appCount) : (sharedModel.multiLCStatus == 2 ? "lc.appList.convertToSharedToShowInLC2".loc : "lc.appList.installTip".loc))
-                                .padding(.horizontal)
-                                .foregroundStyle(.gray)
-                                .animation(searchContext.isTyping ? nil : .easeInOut, value: appCount)
-                                .onTapGesture(count: 3) {
-                                    Task { await authenticateUser() }
-                                }
-                        }.animation(searchContext.isTyping ? nil : .easeInOut, value: LCUtils.appGroupUserDefault.bool(forKey: "LCStrictHiding"))
-
-                        if sharedModel.multiLCStatus == 2 {
-                            Text("lc.appList.manageInPrimaryTip".loc).foregroundStyle(.gray).padding()
+                            .coordinateSpace(name: "scroll")
                         }
-
+                        rightRail
+                            .padding(.trailing, 10)
                     }
-                    .coordinateSpace(name: "scroll")
                     .onAppear {
                         onAppear()
                         if sharedAppSortManager.sortedApps.isEmpty && !sharedModel.apps.isEmpty {
@@ -623,7 +586,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 builtInThemeRevision += 1
             }
             
-            .navigationTitle("lc.appList.myApps".loc)
+            .navigationTitle("容器".loc)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if sharedModel.multiLCStatus != 2 {
@@ -812,6 +775,14 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         .sheet(isPresented: $customSortViewPresent) {
             LCCustomSortView()
         }
+        .sheet(isPresented: $storePresent, onDismiss: {
+            pendingSourceURL = nil
+        }) {
+            LCSourcesView(showsCloseButton: true, initialDeepLink: pendingSourceURL)
+        }
+        .sheet(isPresented: $categoryManagePresent) {
+            LCCategoryManageView()
+        }
         .onAppear() {
             if !isViewAppeared {
                 if let webpageUrlStr = UserDefaults.standard.string(forKey: "webPageToOpen") {
@@ -848,7 +819,6 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 Task { await installFromUrl(urlStr: installUrl.absoluteString) }
             }
         }
-        .searchable(text: $searchContext.query)
 
     }
     
@@ -1142,6 +1112,11 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         } else {
             // enable SDK version spoof by defalut
             finalNewApp.spoofSDKVersion = true
+            // Custom v10: new guest installs default the three 修复 toggles on
+            // （修复文件导入 / 修复本地通知 / 修复后台处理任务）.
+            finalNewApp.fixFilePickerNew = true
+            finalNewApp.fixLocalNotification = true
+            finalNewApp.fixBackgroundTaskIdentifiers = true
         }
         finalNewApp.installationDate = Date.now
         
@@ -1670,6 +1645,12 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             Task { await installFromUrl(urlStr: url.absoluteString) }
             return
         }
+
+        if url.host == "source" {
+            pendingSourceURL = url
+            storePresent = true
+            return
+        }
         
         if url.scheme == "sidestore" && UserDefaults.sideStoreExist() {
             UserDefaults.standard.setValue(url.absoluteString, forKey: "launchAppUrlScheme")
@@ -1741,4 +1722,363 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
 
 extension View {
     func apply<V: View>(@ViewBuilder _ block: (Self) -> V) -> V { block(self) }
+}
+
+// MARK: - Custom v10 container home helpers
+
+extension LCAppListView {
+
+    var containerHeader: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("搜索应用…".loc, text: $searchContext.query)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                if !searchContext.query.isEmpty {
+                    Button {
+                        searchContext.query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color(uiColor: UIColor.secondarySystemBackground))
+            )
+
+            NavigationLink {
+                LCLazyNavigationDestination {
+                    LCSandboxSettingsView()
+                }
+            } label: {
+                Label("沙盒设置".loc, systemImage: "shield.lefthalf.filled")
+                    .font(.system(size: 14, weight: .semibold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12)
+                            .fill(Color(uiColor: UIColor.secondarySystemBackground))
+                    )
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal)
+        .padding(.top, 8)
+    }
+
+    var categoryChipsRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Menu {
+                    Picker("排序".loc, selection: $sharedAppSortManager.appSortType) {
+                        ForEach(AppSortType.allCases, id: \.self) { sortType in
+                            Label(sortType.displayName, systemImage: sortType.systemImage)
+                                .tag(sortType)
+                        }
+                    }
+                    if sharedAppSortManager.appSortType == .custom {
+                        Divider()
+                        Button {
+                            customSortViewPresent = true
+                        } label: {
+                            Label("lc.appList.sort.customManage".loc, systemImage: "slider.horizontal.3")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.arrow.down")
+                        Text(sharedAppSortManager.appSortType.displayName)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10))
+                    }
+                    .font(.system(size: 14))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(
+                        Capsule().fill(Color(uiColor: UIColor.secondarySystemBackground))
+                    )
+                    .foregroundColor(Color(uiColor: UIColor.label))
+                }
+                .onChange(of: sharedAppSortManager.appSortType) { newValue in
+                    if newValue == .custom {
+                        customSortViewPresent = true
+                    }
+                }
+
+                LCCategoryChip(title: "全部".loc, selected: selectedCategory == nil) {
+                    selectedCategory = nil
+                }
+                ForEach(categoryManager.allCategories, id: \.self) { category in
+                    LCCategoryChip(title: category, selected: selectedCategory == category) {
+                        selectedCategory = selectedCategory == category ? nil : category
+                    }
+                }
+                Button {
+                    categoryManagePresent = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 14, weight: .semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(
+                            Capsule().fill(Color(uiColor: UIColor.secondarySystemBackground))
+                        )
+                        .foregroundColor(Color(uiColor: UIColor.label))
+                }
+                .buttonStyle(.plain)
+                Button {
+                    categoryManagePresent = true
+                } label: {
+                    Label("管理".loc, systemImage: "slider.horizontal.3")
+                        .font(.system(size: 14))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(
+                            Capsule().fill(Color(uiColor: UIColor.secondarySystemBackground))
+                        )
+                        .foregroundColor(Color(uiColor: UIColor.label))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal)
+        }
+    }
+
+    var rightRail: some View {
+        VStack(spacing: 14) {
+            Button {
+                storePresent = true
+            } label: {
+                Image(systemName: "storefront")
+                    .font(.system(size: 19))
+                    .frame(width: 46, height: 46)
+                    .background(Circle().fill(Color(uiColor: UIColor.secondarySystemBackground)))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("商店".loc)
+
+            VStack(spacing: 6) {
+                Button {
+                    containerViewMode = containerViewMode == "grid" ? "list" : "grid"
+                } label: {
+                    Image(systemName: containerViewMode == "grid" ? "list.bullet" : "square.grid.2x2")
+                        .font(.system(size: 17))
+                        .frame(width: 42, height: 42)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("列表/网格切换".loc)
+
+                if sharedModel.multiLCStatus != 2 {
+                    Menu {
+                        Button("lc.appList.installFromIpa".loc, systemImage: "doc.badge.plus") {
+                            choosingIPA = true
+                        }
+                        Button("lc.appList.installFromUrl".loc, systemImage: "link.badge.plus") {
+                            Task { await startInstallFromUrl() }
+                        }
+                        Button("lc.appList.openLink".loc, systemImage: "link") {
+                            Task { await onOpenWebViewTapped() }
+                        }
+                    } label: {
+                        Image(systemName: "plus.square")
+                            .font(.system(size: 17))
+                            .frame(width: 42, height: 42)
+                    }
+                    .accessibilityLabel("添加".loc)
+                }
+            }
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 24)
+                    .fill(Color(uiColor: UIColor.secondarySystemBackground))
+            )
+        }
+        .foregroundColor(Color(uiColor: UIColor.label))
+        .shadow(color: Color.black.opacity(0.12), radius: 8, y: 2)
+    }
+
+    @ViewBuilder
+    var appsContent: some View {
+        if containerViewMode == "list" {
+            LazyVStack(spacing: 12) {
+                ForEach(filteredApps, id: \.self) { app in
+                    LCAppListCard(model: app) {
+                        launchGuest(app)
+                    }
+                    .onTapGesture {
+                        launchGuest(app)
+                    }
+                    .contextMenu { appContextMenu(app) }
+                }
+            }
+            .padding()
+        } else {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 12)], spacing: 16) {
+                ForEach(filteredApps, id: \.self) { app in
+                    LCAppGridCell(model: app)
+                        .onTapGesture {
+                            launchGuest(app)
+                        }
+                        .contextMenu { appContextMenu(app) }
+                }
+            }
+            .padding()
+        }
+    }
+
+    @ViewBuilder
+    var hiddenAppsContent: some View {
+        if LCUtils.appGroupUserDefault.bool(forKey: "LCStrictHiding") {
+            if sharedModel.isHiddenAppUnlocked {
+                VStack(alignment: .leading) {
+                    HStack {
+                        Text("lc.appList.hiddenApps".loc)
+                            .font(.system(.title2).bold())
+                        Spacer()
+                    }
+                    .padding(.horizontal)
+                    hiddenAppsGridOrList
+                    if sharedModel.hiddenApps.count == 0 {
+                        Text("lc.appList.hideAppTip".loc)
+                            .foregroundStyle(.gray)
+                            .padding(.horizontal)
+                    }
+                }
+            }
+        } else if sharedModel.hiddenApps.count > 0 {
+            VStack(alignment: .leading) {
+                HStack {
+                    Text("lc.appList.hiddenApps".loc)
+                        .font(.system(.title2).bold())
+                    Spacer()
+                }
+                .padding(.horizontal)
+                if sharedModel.isHiddenAppUnlocked {
+                    hiddenAppsGridOrList
+                } else {
+                    LazyVStack {
+                        ForEach(filteredHiddenApps, id: \.self) { _ in
+                            LCAppSkeletonBanner()
+                        }
+                    }
+                    .padding()
+                    .onTapGesture {
+                        Task { await authenticateUser() }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    var hiddenAppsGridOrList: some View {
+        if containerViewMode == "list" {
+            LazyVStack(spacing: 12) {
+                ForEach(filteredHiddenApps, id: \.self) { app in
+                    LCAppListCard(model: app) {
+                        launchGuest(app)
+                    }
+                    .onTapGesture {
+                        launchGuest(app)
+                    }
+                    .contextMenu { appContextMenu(app) }
+                }
+            }
+            .padding()
+        } else {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 12)], spacing: 16) {
+                ForEach(filteredHiddenApps, id: \.self) { app in
+                    LCAppGridCell(model: app)
+                        .onTapGesture {
+                            launchGuest(app)
+                        }
+                        .contextMenu { appContextMenu(app) }
+                }
+            }
+            .padding()
+        }
+    }
+
+    @ViewBuilder
+    func appContextMenu(_ app: LCAppModel) -> some View {
+        Button {
+            launchGuest(app)
+        } label: {
+            Label("启动".loc, systemImage: "play.fill")
+        }
+        if #available(iOS 16.0, *) {
+            Button {
+                launchGuest(app, multitask: !app.shouldLaunchInMultitaskMode)
+            } label: {
+                Label(app.shouldLaunchInMultitaskMode ? "lc.appBanner.run".loc : "lc.appBanner.multitask".loc,
+                      systemImage: app.shouldLaunchInMultitaskMode ? "play.fill" : "macwindow.badge.plus")
+            }
+        }
+        Button {
+            if app.delegate == nil {
+                app.delegate = self
+            }
+            openNavigationView(view: AnyView(LCAppSettingsView(model: app)))
+        } label: {
+            Label("应用设置".loc, systemImage: "gearshape")
+        }
+        if !app.uiIsShared, let folderName = app.uiSelectedContainer?.folderName,
+           let url = URL(string: "shareddocuments://\(LCPath.dataPath.path)/\(folderName)") {
+            Button {
+                UIApplication.shared.open(url)
+            } label: {
+                Label("lc.appBanner.openDataFolder".loc, systemImage: "folder")
+            }
+        }
+        Menu {
+            Button("未分类".loc) {
+                categoryManager.setCategory(nil, for: app)
+            }
+            ForEach(categoryManager.allCategories, id: \.self) { category in
+                Button {
+                    categoryManager.setCategory(category, for: app)
+                } label: {
+                    if categoryManager.category(for: app) == category {
+                        Label(category, systemImage: "checkmark")
+                    } else {
+                        Text(category)
+                    }
+                }
+            }
+        } label: {
+            Label("分类".loc, systemImage: "tag")
+        }
+    }
+
+    func launchGuest(_ app: LCAppModel, multitask: Bool? = nil) {
+        if app.delegate == nil {
+            app.delegate = self
+        }
+        Task {
+            if app.appInfo.isLocked && !sharedModel.isHiddenAppUnlocked {
+                do {
+                    if !(try await LCUtils.authenticateUser()) {
+                        return
+                    }
+                } catch {
+                    errorInfo = error.localizedDescription
+                    errorShow = true
+                    return
+                }
+            }
+            do {
+                try await app.runApp(multitask: multitask)
+            } catch {
+                errorInfo = error.localizedDescription
+                errorShow = true
+            }
+        }
+    }
 }

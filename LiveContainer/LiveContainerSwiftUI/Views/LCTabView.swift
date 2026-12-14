@@ -22,30 +22,26 @@ struct LCTabView: View {
     let pub = NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)
     
     var body: some View {
+        // Custom v10: three bottom tabs like Gnoix — 容器 / 插件 / LC设置.
+        // The store （商店） moved to a right-side entry on the container
+        // page and opens as a sheet.
         TabView(selection: $sharedModel.selectedTab) {
-            if DataManager.shared.model.multiLCStatus != 2 {
-                LCSourcesView()
-                    .tabItem {
-                        Label("lc.tabView.sources".loc, systemImage: "books.vertical")
-                    }
-                    .tag(LCTabIdentifier.sources)
-            }
             LCAppListView()
                 .tabItem {
-                    Label("lc.tabView.apps".loc, systemImage: "square.stack.3d.up.fill")
+                    Label("容器".loc, systemImage: "square.stack.3d.up.fill")
                 }
                 .tag(LCTabIdentifier.apps)
             if DataManager.shared.model.multiLCStatus != 2 {
                 LCTweaksView()
                     .tabItem{
-                        Label("lc.tabView.tweaks".loc, systemImage: "wrench.and.screwdriver")
+                        Label("插件".loc, systemImage: "wrench.and.screwdriver")
                     }
                     .tag(LCTabIdentifier.tweaks)
             }
-            
+
             LCSettingsView()
                 .tabItem {
-                    Label("lc.tabView.settings".loc, systemImage: "gearshape.fill")
+                    Label("LC设置".loc, systemImage: "gearshape.fill")
                 }
                 .tag(LCTabIdentifier.settings)
         }
@@ -151,7 +147,8 @@ struct LCTabView: View {
             case "certificate":
                 sharedModel.selectedTab = .settings
             case "source":
-                sharedModel.selectedTab = .sources
+                // Store is a sheet on the container page now.
+                sharedModel.selectedTab = .apps
             default:
                 return
             }

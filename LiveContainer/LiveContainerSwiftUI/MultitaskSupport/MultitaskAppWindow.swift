@@ -173,7 +173,7 @@ struct MultitaskAppWindow: View {
                 .onAppear {
                     guard !didRequestManualClose else { return }
                     if let appInfo {
-                        MultitaskRelaunchManager.scheduleRelaunchIfNeeded(bundleId: appInfo.bundleId, dataUUID: appInfo.dataUUID, isManualTermination: false)
+                        MultitaskRelaunchManager.scheduleRelaunchIfNeeded(bundleId: appInfo.bundleId, dataUUID: appInfo.dataUUID, isManualTermination: false, pid: Int32(pid))
                     }
                     if !hasScheduledAutoClose {
                         hasScheduledAutoClose = true
@@ -251,7 +251,12 @@ class MultitaskRelaunchManager: NSObject {
         return defaults.bool(forKey: key)
     }
 
-    static func scheduleRelaunchIfNeeded(bundleId: String, dataUUID: String, isManualTermination: Bool) {
+    static func scheduleRelaunchIfNeeded(bundleId: String, dataUUID: String, isManualTermination: Bool, pid: Int32 = 0) {
+        // Custom v10 false-trigger guard: never relaunch a guest whose
+        // process is still alive.
+        if pid > 0 && getpgid(pid) > 0 {
+            return
+        }
         let defaults = LCUtils.appGroupUserDefault
         let multitaskMode = MultitaskMode(rawValue: defaults.integer(forKey: "LCMultitaskMode")) ?? .virtualWindow
         let hostInBackground = Thread.isMainThread

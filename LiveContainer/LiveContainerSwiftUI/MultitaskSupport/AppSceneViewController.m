@@ -251,6 +251,7 @@
 }
 
 - (void)terminate {
+    self.terminationRequested = YES;
     if(self.isAppRunning) {
         [self.extension _kill:SIGTERM];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -352,6 +353,22 @@
 
 - (void)appTerminationCleanUp {
     if(_isAppTerminationCleanUpCalled) {
+        return;
+    }
+    // Custom v10 false-exit guard: the extension interruption block can
+    // fire while the guest process is still alive (e.g. host background /
+    // foreground churn). Tearing the scene down then made auto-restart
+    // relaunch a guest that never died. If nobody asked to terminate and
+    // the process is alive, recheck shortly and only clean up once it is
+    // truly gone.
+    if(!self.terminationRequested && self.isAppRunning) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if(!self.terminationRequested && self.isAppRunning) {
+                NSLog(@"[LC] ignoring spurious guest exit; pid %d still alive", self.pid);
+                return;
+            }
+            [self appTerminationCleanUp];
+        });
         return;
     }
     _isAppTerminationCleanUpCalled = true;

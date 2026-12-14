@@ -17,6 +17,9 @@ API_AVAILABLE(ios(16.0))
 @property(nonatomic) AppSceneViewController* displayingVC;
 // Custom: weak registry of decorated windows for auto-PiP on background.
 @property(nonatomic, strong) NSHashTable<DecoratedAppSceneViewController*> *decoratedVCs;
+// Custom v10: foreground return asked to end PiP while it was still
+// starting; honored as soon as PiP actually starts.
+@property(nonatomic) BOOL pendingStopOnStart;
 @end
 
 
@@ -77,8 +80,9 @@ static PiPManager* sharedInstance = nil;
         return;
     }
     NSUserDefaults *defaults = NSUserDefaults.lcSharedDefaults;
-    id autoPiP = [defaults objectForKey:@"LCAutoPiPOnBackground"];
-    if(autoPiP && ![defaults boolForKey:@"LCAutoPiPOnBackground"]) {
+    // Custom v10: PiP is manual by default; auto-PiP only when the user
+    // explicitly turned 自动画中画 on.
+    if(![defaults boolForKey:@"LCAutoPiPOnBackground"]) {
         return;
     }
     DecoratedAppSceneViewController *frontmost = nil;
@@ -101,8 +105,12 @@ static PiPManager* sharedInstance = nil;
 
 // Custom: returning to foreground ends PiP and restores the guest window
 // (LCAutoEndPiPOnForeground, unset means on).
+// v10 fix: isPictureInPictureActive is still NO while PiP is starting, so
+// the old check missed that window and PiP finished starting in the
+// foreground. Now any displaying VC counts, and a stop requested during
+// start is replayed from DidStart.
 - (void)hostWillEnterForeground {
-    if(!self.isPiP) {
+    if(!self.displayingVC && !self.isPiP) {
         return;
     }
     NSUserDefaults *defaults = NSUserDefaults.lcSharedDefaults;
@@ -110,10 +118,17 @@ static PiPManager* sharedInstance = nil;
        && ![defaults boolForKey:@"LCAutoEndPiPOnForeground"]) {
         return;
     }
-    [self stopPiP];
+    if(self.isPiP) {
+        [self stopPiP];
+    } else {
+        self.pendingStopOnStart = YES;
+        // Also try stopping now; harmless if PiP has not started yet.
+        [self stopPiP];
+    }
 }
 
 - (void)startPiPWithVC:(AppSceneViewController*)vc {
+    self.pendingStopOnStart = NO;
     [self.pipController stopPictureInPicture];
     if(self.displayingVC) {
         [self.displayingDecoratedVC unminimizeWindowPiP];
@@ -171,7 +186,13 @@ static PiPManager* sharedInstance = nil;
 
 
 - (void)pictureInPictureControllerDidStartPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
-    
+    // Custom v10: foreground return during PiP start asked to end it.
+    if(self.pendingStopOnStart) {
+        self.pendingStopOnStart = NO;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self stopPiP];
+        });
+    }
 }
 
 - (void)pictureInPictureControllerWillStopPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
@@ -180,7 +201,14 @@ static PiPManager* sharedInstance = nil;
 }
 
 - (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
+    self.pendingStopOnStart = NO;
     [self.displayingVC.view insertSubview:self.displayingVC.contentView atIndex:0];
+    // Custom v10: restore guest window geometry/visibility so it does not
+    // come back black or hidden after PiP ends.
+    self.displayingVC.contentView.frame = self.displayingVC.view.bounds;
+    self.displayingVC.contentView.alpha = 1;
+    self.displayingVC.contentView.hidden = NO;
+    [self.displayingDecoratedVC unminimizeWindowPiP];
     [self.displayingVC setBackgroundNotificationEnabled:true];
     // resize if needed (eg orientation differs)
     [self.displayingDecoratedVC updateVerticalConstraints];

@@ -33,6 +33,9 @@ struct AltStoreSourceApp: Identifiable, Hashable {
     let versions: [AltStoreSourceAppVersion]
     let latestVersion: AltStoreSourceAppVersion?
     let isBeta: Bool
+    /// Custom v10: GitHub Store (HiWiki) entries carry owner/repo; tapping
+    /// 获取 opens the GitHub releases flow instead of a direct download.
+    var githubRepo: String? = nil
 }
 
 struct AltStoreSource: Identifiable, Hashable {
@@ -154,6 +157,61 @@ final class AltStoreSourcesViewModel: ObservableObject {
     @Published var isRefreshingAll = false
     private let defaultsKey = "LCAltStoreSourceURLs"
 
+    // Custom v10: per-source enable toggle + GitHub repo sources.
+    @Published private(set) var disabledSourceURLs: Set<String> = []
+    @Published private(set) var githubRepos: [String] = []
+    private let disabledDefaultsKey = "LCAltStoreDisabledSourceURLs"
+    private let githubReposDefaultsKey = "LCGitHubRepoSources"
+
+    func isEnabled(_ item: SourceItem) -> Bool {
+        !disabledSourceURLs.contains(item.url.absoluteString)
+    }
+
+    func setEnabled(_ enabled: Bool, for item: SourceItem) {
+        if enabled {
+            disabledSourceURLs.remove(item.url.absoluteString)
+        } else {
+            disabledSourceURLs.insert(item.url.absoluteString)
+        }
+        UserDefaults.standard.set(Array(disabledSourceURLs), forKey: disabledDefaultsKey)
+    }
+
+    func addGitHubRepo(from rawValue: String) -> String? {
+        guard let repo = Self.normalizeGitHubRepo(rawValue) else {
+            return "仓库地址不对，填 owner/repo 或 GitHub 仓库链接".loc
+        }
+        if githubRepos.contains(repo) {
+            return "lc.sources.error.duplicate".loc
+        }
+        githubRepos.append(repo)
+        UserDefaults.standard.set(githubRepos, forKey: githubReposDefaultsKey)
+        return nil
+    }
+
+    func removeGitHubRepo(_ repo: String) {
+        githubRepos.removeAll { $0 == repo }
+        UserDefaults.standard.set(githubRepos, forKey: githubReposDefaultsKey)
+    }
+
+    static func normalizeGitHubRepo(_ rawValue: String) -> String? {
+        var value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return nil }
+        if value.hasSuffix(".git") {
+            value = String(value.dropLast(4))
+        }
+        if let url = URL(string: value), let host = url.host, host.contains("github.com") {
+            let parts = url.pathComponents.filter { $0 != "/" }
+            guard parts.count >= 2 else { return nil }
+            return "\(parts[0])/\(parts[1])"
+        }
+        let parts = value.split(separator: "/").map(String.init)
+        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty,
+              !value.contains(" "), !value.contains("://") else {
+            return nil
+        }
+        return "\(parts[0])/\(parts[1])"
+    }
+
     private let cacheDirectoryName = "AltStoreSourceCache"
     private var hasLoadedSources = false
     
@@ -231,6 +289,8 @@ final class AltStoreSourcesViewModel: ObservableObject {
     
     private func loadStoredSources() {
         let defaults = UserDefaults.standard
+        disabledSourceURLs = Set(defaults.array(forKey: disabledDefaultsKey) as? [String] ?? [])
+        githubRepos = defaults.array(forKey: githubReposDefaultsKey) as? [String] ?? []
         let stored = defaults.array(forKey: defaultsKey) as? [String] ?? []
         let urls = stored.compactMap { URL(string: $0) }
         self.sources = urls.map { SourceItem(url: $0, isLoading: false) }
@@ -329,7 +389,96 @@ enum AltStoreSourceLoader {
     }
     
     static func decode(from data: Data, baseURL: URL) throws -> AltStoreSource {
-        try decodeSource(from: data, baseURL: baseURL)
+        // Custom v10: GitHub Store (HiWiki) is not an AltStore JSON source;
+        // it ships a Nuxt devalue payload of GitHub repos. Parse rows into
+        // apps that route through the GitHub releases flow.
+        if baseURL.host == "git.hiwiki.org" {
+            return try decodeHiWiki(from: data)
+        }
+        return try decodeSource(from: data, baseURL: baseURL)
+    }
+
+    static let hiWikiPayloadURL = URL(string: "https://git.hiwiki.org/zh-CN/platform/ios/_payload.json")!
+
+    private static func decodeHiWiki(from data: Data) throws -> AltStoreSource {
+        guard let table = try JSONSerialization.jsonObject(with: data) as? [Any] else {
+            throw NSError(domain: "AltStoreSource", code: 0, userInfo: [NSLocalizedDescriptionKey: "lc.sources.error.malformed".loc])
+        }
+        // Devalue: values live in a flat table; dict/array entries are
+        // indices into it, -1 means undefined, ["ShallowReactive", idx]
+        // wraps a value.
+        // References are indices into the table (-1 = undefined); table
+        // entries that are primitives are final values.
+        func deref(_ value: Any?, depth: Int) -> Any? {
+            guard depth < 16, let index = value as? Int,
+                  index >= 0, index < table.count else { return nil }
+            return resolveValue(table[index], depth: depth + 1)
+        }
+        func resolveValue(_ value: Any, depth: Int) -> Any? {
+            guard depth < 16 else { return nil }
+            if let array = value as? [Any] {
+                if array.count == 2, let tag = array.first as? String,
+                   tag == "ShallowReactive" || tag == "Reactive" {
+                    return deref(array[1], depth: depth + 1)
+                }
+                return array.map { deref($0, depth: depth + 1) as Any }
+            }
+            if let dict = value as? [String: Any] {
+                var out: [String: Any] = [:]
+                for (key, raw) in dict {
+                    if let resolved = deref(raw, depth: depth + 1) {
+                        out[key] = resolved
+                    }
+                }
+                return out
+            }
+            return value
+        }
+        guard let first = table.first,
+              let root = resolveValue(first, depth: 0) as? [String: Any],
+              let dataDict = root["data"] as? [String: Any],
+              let slice = dataDict.values.first(where: { ($0 as? [String: Any])?["rows"] != nil }) as? [String: Any],
+              let rows = slice["rows"] as? [Any] else {
+            throw NSError(domain: "AltStoreSource", code: 0, userInfo: [NSLocalizedDescriptionKey: "lc.sources.error.malformed".loc])
+        }
+        var apps: [AltStoreSourceApp] = []
+        for rawRow in rows {
+            guard let row = rawRow as? [String: Any],
+                  let owner = row["owner"] as? String,
+                  let repo = row["repo"] as? String else {
+                continue
+            }
+            let stars = (row["starCount"] as? NSNumber)?.intValue ?? 0
+            let tag = row["latestTag"] as? String ?? ""
+            var subtitleParts: [String] = [owner]
+            if stars > 0 { subtitleParts.append("★ \(stars)") }
+            if !tag.isEmpty { subtitleParts.append(tag) }
+            apps.append(AltStoreSourceApp(
+                name: repo,
+                bundleIdentifier: "\(owner)/\(repo)",
+                developerName: owner,
+                subtitle: subtitleParts.joined(separator: " · "),
+                description: row["description"] as? String,
+                iconURL: URL(string: "https://github.com/\(owner).png?size=120"),
+                tintColor: nil,
+                screenshots: [],
+                versions: [],
+                latestVersion: nil,
+                isBeta: false,
+                githubRepo: "\(owner)/\(repo)"
+            ))
+        }
+        return AltStoreSource(
+            name: "GitHub Store",
+            identifier: "git.hiwiki.org",
+            subtitle: "HiWiki 开源应用商店".loc,
+            description: nil,
+            iconURL: URL(string: "https://git.hiwiki.org/favicon.ico"),
+            headerURL: nil,
+            tintColor: nil,
+            website: URL(string: "https://git.hiwiki.org/zh-CN/platform/ios"),
+            apps: apps
+        )
     }
     
     private static func decodeSource(from data: Data, baseURL: URL) throws -> AltStoreSource {
@@ -484,16 +633,30 @@ private extension Color {
 }
 
 struct LCSourcesView: View {
+    // Custom v10: store opens as a sheet from the container page.
+    var showsCloseButton = false
+    var initialDeepLink: URL? = nil
+
     @StateObject private var viewModel = AltStoreSourcesViewModel()
     @State private var errorMessage: String?
     @State private var sourcePendingRemoval: AltStoreSourcesViewModel.SourceItem?
     @ObservedObject public var searchContext: SearchContext = SearchContext()
     @State private var expandedSources: Set<URL> = []
     @State private var isManagingSources = false
-    
+    @State private var selectedSourceURL: URL? = nil
+    @State private var githubRepoToOpen: String? = nil
+
     @EnvironmentObject private var sharedModel : SharedModel
-    
+    @Environment(\.dismiss) private var dismiss
+
     @State private var isViewAppeared = false
+
+    private var visibleSources: [AltStoreSourcesViewModel.SourceItem] {
+        viewModel.sources.filter { item in
+            viewModel.isEnabled(item)
+                && (selectedSourceURL == nil || selectedSourceURL == item.url)
+        }
+    }
     
     var body: some View {
         NavigationView {
@@ -510,9 +673,11 @@ struct LCSourcesView: View {
                     .padding()
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 } else {
-                    ScrollView {
+                    VStack(spacing: 0) {
+                        sourceChipsRow
+                        ScrollView {
                         LazyVStack(spacing: 16) {
-                            ForEach(viewModel.sources, id: \.id) { item in
+                            ForEach(visibleSources, id: \.id) { item in
                                 let apps = filteredApps(for: item)
                                 AltStoreSourceSectionView(
                                     item: item,
@@ -540,10 +705,11 @@ struct LCSourcesView: View {
                             }
                         }
                         .padding(.vertical)
+                        }
                     }
                 }
             }
-            .navigationTitle("lc.tabView.sources".loc)
+            .navigationTitle("商店".loc)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if viewModel.isRefreshingAll {
@@ -555,8 +721,15 @@ struct LCSourcesView: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("lc.sources.addSource".loc, systemImage: "plus") {
-                        isManagingSources = true
+                    HStack(spacing: 16) {
+                        Button("lc.sources.addSource".loc, systemImage: "plus") {
+                            isManagingSources = true
+                        }
+                        if showsCloseButton {
+                            Button("lc.common.close".loc) {
+                                dismiss()
+                            }
+                        }
                     }
                 }
             }
@@ -610,33 +783,61 @@ struct LCSourcesView: View {
                 )
             }
         }
+        .sheet(item: Binding(
+            get: { githubRepoToOpen.map { GitHubRepoSelection(repo: $0) } },
+            set: { githubRepoToOpen = $0?.repo }
+        )) { selection in
+            LCGitHubReleasesView(repo: selection.repo) {
+                // Install chosen: close store, container page installs.
+                githubRepoToOpen = nil
+                dismiss()
+            }
+        }
         .searchable(text: $searchContext.query, placement: .navigationBarDrawer(displayMode: .always))
 
         .onAppear {
-            if sharedModel.selectedTab == .sources {
-                viewModel.loadSourcesIfNeeded()
-            }
-            expandedSources = []
+            viewModel.loadSourcesIfNeeded()
             if !isViewAppeared {
-                guard sharedModel.selectedTab == .sources, let link = sharedModel.deepLink else { return }
-                sharedModel.deepLink = nil
-                handleURL(url: link)
                 isViewAppeared = true
-            }
-        }
-        .onChange(of: sharedModel.selectedTab) { tab in
-            if tab == .sources {
-                viewModel.loadSourcesIfNeeded()
+                if let initialDeepLink {
+                    handleURL(url: initialDeepLink)
+                }
             }
         }
         .onChange(of: viewModel.sources) { newSources in
             let newSet = Set(newSources.map { $0.id })
             expandedSources = expandedSources.intersection(newSet)
         }
-        .onChange(of: sharedModel.deepLink) { link in
-            guard sharedModel.selectedTab == .sources, let link else { return }
-            sharedModel.deepLink = nil
-            handleURL(url: link)
+    }
+
+    // Custom v10: 全部源 / 单源 filter chips.
+    private var sourceChipsRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                LCCategoryChip(title: "全部源".loc, selected: selectedSourceURL == nil) {
+                    selectedSourceURL = nil
+                }
+                ForEach(viewModel.sources.filter { viewModel.isEnabled($0) }, id: \.id) { item in
+                    LCCategoryChip(title: item.source?.name ?? item.displayName,
+                                   selected: selectedSourceURL == item.url) {
+                        selectedSourceURL = selectedSourceURL == item.url ? nil : item.url
+                        expandedSources.insert(item.id)
+                    }
+                }
+                Button {
+                    isManagingSources = true
+                } label: {
+                    Label("应用源管理".loc, systemImage: "slider.horizontal.3")
+                        .font(.system(size: 14))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Capsule().fill(Color(uiColor: UIColor.secondarySystemBackground)))
+                        .foregroundColor(Color(uiColor: UIColor.label))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 8)
         }
     }
     
@@ -645,7 +846,7 @@ struct LCSourcesView: View {
     }
     
     private var totalFilteredAppCount: Int {
-        viewModel.sources.reduce(0) { partialResult, item in
+        visibleSources.reduce(0) { partialResult, item in
             partialResult + filteredApps(for: item).count
         }
     }
@@ -688,18 +889,22 @@ struct LCSourcesView: View {
     
     @MainActor
     private func install(app: AltStoreSourceApp) {
+        // Custom v10: GitHub Store entries go through the releases flow.
+        if let repo = app.githubRepo {
+            githubRepoToOpen = repo
+            return
+        }
         guard let downloadURL = app.latestVersion?.downloadURL else {
             errorMessage = "lc.sources.error.missingDownload".loc
             return
         }
+        dismiss()
         withAnimation {
             DataManager.shared.model.selectedTab = .apps
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             NotificationCenter.default.post(name: NSNotification.InstallAppNotification, object: ["url": downloadURL])
         }
-
-
     }
     
     private func toggleExpansion(for id: URL) {
@@ -722,7 +927,6 @@ struct LCSourcesView: View {
                     }
                 }
                 if let sourceUrl {
-                    DataManager.shared.model.selectedTab = .sources
                     Task { await handleAddSource(sourceUrl) }
                 }
             }
@@ -739,6 +943,24 @@ private struct ManageSourcesSheet: View {
     @State private var isAddingManual = false
     @State private var sourcePendingRemoval: AltStoreSourcesViewModel.SourceItem?
     @FocusState private var isManualFieldFocused: Bool
+    // Custom v10
+    @State private var githubRepoValue = ""
+    @State private var githubError: String? = nil
+    @State private var githubRepoToOpen: String? = nil
+    @State private var addingRecommendedURL: String? = nil
+
+    /// Gnoix's recommended sources (verified live 2026-12-14), shown in
+    /// 热门推荐 only — tap 添加 to subscribe. Flycast omitted (404 dead).
+    static let recommendedSources: [(name: String, subtitle: String, url: String)] = [
+        ("GitHub Store", "HiWiki 开源应用商店", "https://git.hiwiki.org/zh-CN/platform/ios/_payload.json"),
+        ("AltGallery", "社区开源精品源", "https://raw.githubusercontent.com/bebound/AltGallery/master/all-apps.json"),
+        ("CyPwn IPA Library", "顶级修改与破解库", "https://ipa.cypwn.xyz/cypwn.json"),
+        ("Quantum Source++", "量子源++", "https://raw.githubusercontent.com/QuarkSources/quarksources.github.io/main/dist/quantumsource++.min.json"),
+        ("UTM Repository", "UTM 虚拟机官方源", "https://alt.getutm.app"),
+        ("SideStore Team Picks", "社区精选经典应用源", "https://community-apps.sidestore.io/sidecommunity.json"),
+        ("AltStore", "AltStore 官方应用源", "https://apps.altstore.io"),
+        ("Epic Games", "Epic Games 官方大作源", "https://content-download-egs.distro.on.epicgames.com/iOS/altstore/source.json"),
+    ]
     
     var body: some View {
         NavigationView {
@@ -761,6 +983,12 @@ private struct ManageSourcesSheet: View {
                                         .foregroundStyle(.secondary)
                                         .textSelection(.enabled)
                                 }
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { viewModel.isEnabled(item) },
+                                    set: { viewModel.setEnabled($0, for: item) }
+                                ))
+                                .labelsHidden()
                             }
                             .swipeActions(edge: .trailing) {
                                 Button(role: .destructive) {
@@ -802,9 +1030,92 @@ private struct ManageSourcesSheet: View {
                 } header: {
                     Text("lc.sources.manage.manual".loc)
                 }
+
+                // Custom v10: GitHub repository sources.
+                Section {
+                    ForEach(viewModel.githubRepos, id: \.self) { repo in
+                        HStack {
+                            Label(repo, systemImage: "chevron.left.forwardslash.chevron.right")
+                            Spacer()
+                            Button("发行版".loc) {
+                                githubRepoToOpen = repo
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) {
+                                viewModel.removeGitHubRepo(repo)
+                            } label: {
+                                Label("lc.sources.removeSource".loc, systemImage: "trash")
+                            }
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 12) {
+                        TextField("owner/repo 或 GitHub 仓库链接".loc, text: $githubRepoValue)
+                            .textContentType(.URL)
+                            .keyboardType(.URL)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                        Button {
+                            githubError = viewModel.addGitHubRepo(from: githubRepoValue)
+                            if githubError == nil {
+                                githubRepoValue = ""
+                            }
+                        } label: {
+                            Text("添加 GitHub 仓库源".loc)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(githubRepoValue.trimmingCharacters(in: .whitespaces).isEmpty)
+                        if let githubError {
+                            Text(githubError)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                } header: {
+                    Text("GitHub 仓库源".loc)
+                } footer: {
+                    Text("下载发行版里的 IPA，选安装进容器或导出保存。".loc)
+                }
+
+                // Custom v10: recommended sources, tap 添加 to subscribe.
+                Section {
+                    ForEach(Self.recommendedSources, id: \.url) { recommended in
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(recommended.name)
+                                    .bold()
+                                Text(recommended.subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if viewModel.sources.contains(where: { $0.url.absoluteString == recommended.url }) {
+                                Text("已添加".loc)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else if addingRecommendedURL == recommended.url {
+                                ProgressView()
+                            } else {
+                                Button("添加".loc) {
+                                    addingRecommendedURL = recommended.url
+                                    Task {
+                                        _ = await onAdd(recommended.url)
+                                        addingRecommendedURL = nil
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("热门推荐源".loc)
+                }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("lc.sources.addSource".loc)
+            .navigationTitle("应用源管理".loc)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("lc.common.close".loc) {
@@ -830,6 +1141,15 @@ private struct ManageSourcesSheet: View {
             }
         } message: { item in
             Text("lc.sources.removeConfirmation.message %@".localizeWithFormat(item.displayName))
+        }
+        .sheet(item: Binding(
+            get: { githubRepoToOpen.map { GitHubRepoSelection(repo: $0) } },
+            set: { githubRepoToOpen = $0?.repo }
+        )) { selection in
+            LCGitHubReleasesView(repo: selection.repo) {
+                githubRepoToOpen = nil
+                isPresented = false
+            }
         }
         .navigationViewStyle(StackNavigationViewStyle())
     }
@@ -1033,7 +1353,7 @@ private struct LCSourceAppBanner: View {
             Button {
                 installAction(app)
             } label: {
-                Text("lc.common.install".loc)
+                Text(app.githubRepo != nil ? "获取".loc : "lc.common.install".loc)
                     .bold()
                     .foregroundColor(.white)
                     .lineLimit(1)

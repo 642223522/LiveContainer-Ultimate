@@ -29,6 +29,9 @@ API_AVAILABLE(ios(16.0))
 @property(nonatomic) id<AppSceneViewControllerDelegate> delegate;
 @property(nonatomic) BOOL isAppRunning;
 @property(nonatomic) BOOL shouldIgnoreSceneUpdates, shouldSkipDebounceOnce;
+// Custom v10: set when terminate() was explicitly requested, so the
+// false-exit guard in appTerminationCleanUp does not block manual close.
+@property(nonatomic) BOOL terminationRequested;
 @property(nonatomic) CGFloat scaleRatio;
 @property(nonatomic) UIView* contentView;
 @property(nonatomic) _UIScenePresenter *presenter;
