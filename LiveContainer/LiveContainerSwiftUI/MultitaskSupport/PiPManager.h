@@ -20,8 +20,5 @@ API_AVAILABLE(ios(16.0))
 - (BOOL)isPiPWithDecoratedVC:(UIViewController*)vc;
 - (void)stopPiP;
 - (void)startPiPWithVC:(AppSceneViewController*)vc;
-// Custom: decorated windows register here so PiP can auto-start for the
-// frontmost guest when the host enters background.
-- (void)registerDecoratedVC:(DecoratedAppSceneViewController*)vc;
 
 @end

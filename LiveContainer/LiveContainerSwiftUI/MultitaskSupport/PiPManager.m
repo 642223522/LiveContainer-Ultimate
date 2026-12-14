@@ -15,8 +15,6 @@ API_AVAILABLE(ios(16.0))
 @property(nonatomic, strong) AVPictureInPictureVideoCallViewController *pipVideoCallViewController;
 @property(nonatomic, strong) AVPictureInPictureController *pipController;
 @property(nonatomic) AppSceneViewController* displayingVC;
-// Custom: weak registry of decorated windows for auto-PiP on background.
-@property(nonatomic, strong) NSHashTable<DecoratedAppSceneViewController*> *decoratedVCs;
 // Custom v10: foreground return asked to end PiP while it was still
 // starting; honored as soon as PiP actually starts.
 @property(nonatomic) BOOL pendingStopOnStart;
@@ -55,52 +53,16 @@ static PiPManager* sharedInstance = nil;
         NSError* error = nil;
         [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:&error];
         [[AVAudioSession sharedInstance] setActive:YES withOptions:1 error:&error];
-        // Custom: auto-PiP for the frontmost guest when host enters background.
-        self.decoratedVCs = [NSHashTable weakObjectsHashTable];
-        [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(hostDidEnterBackground)
-                                                     name:UIApplicationDidEnterBackgroundNotification
-                                                   object:nil];
+        // Custom v10: v9 auto-PiP on background removed entirely — it
+        // fought the built-in PiP behavior (device-verified jumping).
+        // PiP is manual via the title-bar button; built-in
+        // 自动结束画中画模式 (LCAutoEndPiP) is left untouched.
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(hostWillEnterForeground)
                                                      name:UIApplicationWillEnterForegroundNotification
                                                    object:nil];
     }
     return self;
-}
-
-// Custom
-- (void)registerDecoratedVC:(DecoratedAppSceneViewController*)vc {
-    [self.decoratedVCs addObject:vc];
-}
-
-// Custom
-- (void)hostDidEnterBackground {
-    if(self.isPiP) {
-        return;
-    }
-    NSUserDefaults *defaults = NSUserDefaults.lcSharedDefaults;
-    // Custom v10: PiP is manual by default; auto-PiP only when the user
-    // explicitly turned 自动画中画 on.
-    if(![defaults boolForKey:@"LCAutoPiPOnBackground"]) {
-        return;
-    }
-    DecoratedAppSceneViewController *frontmost = nil;
-    NSInteger frontmostIndex = -1;
-    for(DecoratedAppSceneViewController *vc in self.decoratedVCs) {
-        UIView *view = vc.view;
-        if(!view.window || view.hidden || view.alpha < 0.5 || !vc.appSceneVC.isAppRunning) {
-            continue;
-        }
-        NSInteger index = [view.superview.subviews indexOfObject:view];
-        if(index != NSNotFound && index > frontmostIndex) {
-            frontmostIndex = index;
-            frontmost = vc;
-        }
-    }
-    if(frontmost) {
-        [self startPiPWithVC:frontmost.appSceneVC];
-    }
 }
 
 // Custom: returning to foreground ends PiP and restores the guest window

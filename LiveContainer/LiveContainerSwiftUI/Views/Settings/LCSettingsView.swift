@@ -951,7 +951,6 @@ struct LCBackgroundDisplaySettingsView: View {
     @AppStorage("LCBackgroundAutoRestartEnabled", store: LCUtils.appGroupUserDefault) var backgroundAutoRestart = true
     @AppStorage("LCCrashAutoReconnectEnabled", store: LCUtils.appGroupUserDefault) var crashAutoReconnect = true
     @AppStorage("LCAutoEndPiPOnForeground", store: LCUtils.appGroupUserDefault) var autoEndPiPOnForeground = true
-    @AppStorage("LCAutoPiPOnBackground", store: LCUtils.appGroupUserDefault) var autoPiPOnBackground = false
 
     private var statusText: String {
         if !keepAlive.isEnabled {
@@ -1010,11 +1009,6 @@ struct LCBackgroundDisplaySettingsView: View {
 
                 Toggle(isOn: $crashAutoReconnect) {
                     Label("意外闪退自动重连".loc, systemImage: "bolt.horizontal.circle")
-                }
-                .tint(.green)
-
-                Toggle(isOn: $autoPiPOnBackground) {
-                    Label("切后台自动画中画（关=手动点按钮）".loc, systemImage: "pip.enter")
                 }
                 .tint(.green)
 

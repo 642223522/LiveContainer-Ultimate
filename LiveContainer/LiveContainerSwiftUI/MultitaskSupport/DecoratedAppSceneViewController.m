@@ -60,10 +60,8 @@
         }
     }];
     
-    // Custom: register for auto-PiP when the host enters background.
-    [PiPManager.shared registerDecoratedVC:self];
-
     // Custom: visible PiP button in the title bar (was only in title menu).
+    // PiP is manual only (v10: v9 auto-PiP removed).
     UIImage *pipImage = [UIImage systemImageNamed:@"pip.enter"];
     UIImageConfiguration *pipConfig = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium];
     pipImage = [pipImage imageWithConfiguration:pipConfig];
