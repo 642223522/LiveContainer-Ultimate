@@ -130,6 +130,7 @@ struct MultitaskAppWindow: View {
     @Environment(\.openWindow) var openWindow
     @AppStorage("LCMultitaskMode", store: LCUtils.appGroupUserDefault) var multitaskMode: MultitaskMode = .virtualWindow
     @AppStorage("LCSkipTerminatedScreen", store: LCUtils.appGroupUserDefault) var skipTerminatedScreen = false
+    @AppStorage("LCBackgroundKeepAliveEnabled", store: LCUtils.appGroupUserDefault) var keepAliveEnabled = false
     let pub = NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)
     init(id: String) {
         guard let appInfo = MultitaskWindowManager.appDict[id] else {
@@ -165,7 +166,7 @@ struct MultitaskAppWindow: View {
                 }
             }
             
-        } else if skipTerminatedScreen && isVirtualWindowMode, appInfo != nil {
+        } else if (skipTerminatedScreen || keepAliveEnabled) && isVirtualWindowMode, appInfo != nil {
             Color.clear
                 .ignoresSafeArea(.all, edges: .all)
                 .onAppear {
@@ -233,17 +234,30 @@ struct MultitaskAppWindow: View {
 @objcMembers
 class MultitaskRelaunchManager: NSObject {
     private static var pendingKeys: Set<String> = []
+    private static var relaunchHistory: [String: [Date]] = [:]
     private static let pendingLock = NSLock()
-    
+
+    // Custom: background keep-alive being on also enables auto-restart of a
+    // guest the system killed, without needing the two separate toggles.
+    static var isAutoRestartEnabled: Bool {
+        let defaults = LCUtils.appGroupUserDefault
+        if defaults.bool(forKey: "LCBackgroundKeepAliveEnabled") {
+            return true
+        }
+        return defaults.bool(forKey: "LCSkipTerminatedScreen")
+            && defaults.bool(forKey: "LCRestartTerminatedApp")
+    }
+
     static func scheduleRelaunchIfNeeded(bundleId: String, dataUUID: String, isManualTermination: Bool) {
         let defaults = LCUtils.appGroupUserDefault
         let multitaskMode = MultitaskMode(rawValue: defaults.integer(forKey: "LCMultitaskMode")) ?? .virtualWindow
-        guard defaults.bool(forKey: "LCSkipTerminatedScreen"),
-              defaults.bool(forKey: "LCRestartTerminatedApp"),
+        guard isAutoRestartEnabled,
               multitaskMode == .virtualWindow,
               !isManualTermination else { return }
-        
+
         let key = "\(bundleId)#\(dataUUID)"
+        // Custom: cap relaunches so a guest that crashes on launch cannot loop.
+        guard recordRelaunchAttemptIfAllowed(key: key) else { return }
         guard markPendingIfNeeded(key: key) else { return }
         
         Task {
@@ -253,6 +267,20 @@ class MultitaskRelaunchManager: NSObject {
         }
     }
     
+    private static func recordRelaunchAttemptIfAllowed(key: String) -> Bool {
+        pendingLock.lock()
+        defer { pendingLock.unlock() }
+        let cutoff = Date.now.addingTimeInterval(-300)
+        var attempts = (relaunchHistory[key] ?? []).filter { $0 > cutoff }
+        guard attempts.count < 3 else {
+            relaunchHistory[key] = attempts
+            return false
+        }
+        attempts.append(.now)
+        relaunchHistory[key] = attempts
+        return true
+    }
+
     private static func markPendingIfNeeded(key: String) -> Bool {
         pendingLock.lock()
         defer { pendingLock.unlock() }

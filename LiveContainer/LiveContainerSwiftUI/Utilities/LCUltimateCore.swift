@@ -1595,6 +1595,7 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
     private var player: AVAudioPlayer?
     private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
     private var didRegisterObservers = false
+    private var watchdogTimer: Timer?
 
     private override init() {
         self.isEnabled = LCUtils.appGroupUserDefault.bool(forKey: Self.defaultsKey)
@@ -1653,6 +1654,43 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
                 self.startPlayback()
             }
         }
+        // Custom: unplugging headphones or losing a Bluetooth route can pause
+        // the silent player; resume so the host stays resident in background.
+        nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            let rawReason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue
+            let reason = rawReason.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
+            Task { @MainActor in
+                guard let self, self.isEnabled else { return }
+                if reason == .oldDeviceUnavailable || reason == .newDeviceAvailable || reason == .categoryChange {
+                    self.startPlayback()
+                }
+            }
+        }
+    }
+
+    // Custom: watchdog that restarts silent playback if anything stopped it
+    // while keep-alive is enabled (route loss, session deactivation, etc.).
+    private func ensureWatchdog() {
+        guard watchdogTimer == nil else { return }
+        let timer = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isEnabled else { return }
+                if self.player?.isPlaying != true {
+                    self.startPlayback()
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        watchdogTimer = timer
+    }
+
+    private func stopWatchdog() {
+        watchdogTimer?.invalidate()
+        watchdogTimer = nil
     }
 
     func syncWithPreference() {
@@ -1761,9 +1799,13 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
         } catch {
             isActive = false
         }
+        if isEnabled {
+            ensureWatchdog()
+        }
     }
 
     private func stopPlayback(deactivateSessionIfAllowed: Bool) {
+        stopWatchdog()
         player?.stop()
         player = nil
         isActive = false
