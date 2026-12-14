@@ -15,6 +15,8 @@ API_AVAILABLE(ios(16.0))
 @property(nonatomic, strong) AVPictureInPictureVideoCallViewController *pipVideoCallViewController;
 @property(nonatomic, strong) AVPictureInPictureController *pipController;
 @property(nonatomic) AppSceneViewController* displayingVC;
+// Custom: weak registry of decorated windows for auto-PiP on background.
+@property(nonatomic, strong) NSHashTable<DecoratedAppSceneViewController*> *decoratedVCs;
 @end
 
 
@@ -45,10 +47,52 @@ static PiPManager* sharedInstance = nil;
 }
 
 - (instancetype)init {
-    NSError* error = nil;
-    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:&error];
-    [[AVAudioSession sharedInstance] setActive:YES withOptions:1 error:&error];
+    self = [super init];
+    if(self) {
+        NSError* error = nil;
+        [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:&error];
+        [[AVAudioSession sharedInstance] setActive:YES withOptions:1 error:&error];
+        // Custom: auto-PiP for the frontmost guest when host enters background.
+        self.decoratedVCs = [NSHashTable weakObjectsHashTable];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(hostDidEnterBackground)
+                                                     name:UIApplicationDidEnterBackgroundNotification
+                                                   object:nil];
+    }
     return self;
+}
+
+// Custom
+- (void)registerDecoratedVC:(DecoratedAppSceneViewController*)vc {
+    [self.decoratedVCs addObject:vc];
+}
+
+// Custom
+- (void)hostDidEnterBackground {
+    if(self.isPiP) {
+        return;
+    }
+    NSUserDefaults *defaults = NSUserDefaults.lcSharedDefaults;
+    id autoPiP = [defaults objectForKey:@"LCAutoPiPOnBackground"];
+    if(autoPiP && ![defaults boolForKey:@"LCAutoPiPOnBackground"]) {
+        return;
+    }
+    DecoratedAppSceneViewController *frontmost = nil;
+    NSInteger frontmostIndex = -1;
+    for(DecoratedAppSceneViewController *vc in self.decoratedVCs) {
+        UIView *view = vc.view;
+        if(!view.window || view.hidden || view.alpha < 0.5 || !vc.appSceneVC.isAppRunning) {
+            continue;
+        }
+        NSInteger index = [view.superview.subviews indexOfObject:view];
+        if(index != NSNotFound && index > frontmostIndex) {
+            frontmostIndex = index;
+            frontmost = vc;
+        }
+    }
+    if(frontmost) {
+        [self startPiPWithVC:frontmost.appSceneVC];
+    }
 }
 
 - (void)startPiPWithVC:(AppSceneViewController*)vc {

@@ -5,6 +5,11 @@ import Intents
 @objc class AppDelegate: UIResponder, UIApplicationDelegate {
         
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? ) -> Bool {
+        // Custom defaults: guests launch in multitask window mode unless the
+        // per-app setting says otherwise; frontmost guest auto-enters PiP
+        // when the host goes to background. Both remain user-toggleable.
+        UserDefaults.standard.register(defaults: ["LCLaunchInMultitaskMode": true])
+        LCUtils.appGroupUserDefault.register(defaults: ["LCAutoPiPOnBackground": true])
         LCOnDevicePairingController.shared.registerBackgroundTask()
         Task { @MainActor in
             LCBackgroundKeepAliveManager.shared.syncWithPreference()

@@ -35518,6 +35518,23 @@
         }
       }
     },
+    "lc.settings.autoPiPOnBackground" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auto PiP When Entering Background"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "进后台自动画中画"
+          }
+        }
+      }
+    },
     "lc.settings.autoEndPiP" : {
       "extractionState" : "stale",
       "localizations" : {

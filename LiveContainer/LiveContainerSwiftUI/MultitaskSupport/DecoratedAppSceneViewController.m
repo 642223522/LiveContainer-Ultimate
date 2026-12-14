@@ -60,6 +60,16 @@
         }
     }];
     
+    // Custom: register for auto-PiP when the host enters background.
+    [PiPManager.shared registerDecoratedVC:self];
+
+    // Custom: visible PiP button in the title bar (was only in title menu).
+    UIImage *pipImage = [UIImage systemImageNamed:@"pip.enter"];
+    UIImageConfiguration *pipConfig = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium];
+    pipImage = [pipImage imageWithConfiguration:pipConfig];
+    UIBarButtonItem *pipButton = [[UIBarButtonItem alloc] initWithImage:pipImage style:UIBarButtonItemStylePlain target:self action:@selector(togglePiP)];
+    pipButton.tintColor = [UIColor systemBlueColor];
+
     UIImage *minimizeImage = [UIImage systemImageNamed:@"minus.circle"];
     UIImageConfiguration *minimizeConfig = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium];
     minimizeImage = [minimizeImage imageWithConfiguration:minimizeConfig];
@@ -79,7 +89,7 @@
     UIBarButtonItem *closeButton = [[UIBarButtonItem alloc] initWithImage:closeImage style:UIBarButtonItemStylePlain target:self action:@selector(closeWindow)];
     closeButton.tintColor = [UIColor systemRedColor];
     
-    NSArray *barButtonItems = @[closeButton, self.maximizeButton, minimizeButton];
+    NSArray *barButtonItems = @[closeButton, self.maximizeButton, minimizeButton, pipButton];
     if([NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"]) {
         // resize handle overlaps the close button, so put the buttons on the left
         self.navigationItem.leftBarButtonItems = barButtonItems;
@@ -237,6 +247,15 @@
             settings.safeAreaInsetsPortrait = UIEdgeInsetsZero;
         }
     }];
+}
+
+// Custom: title-bar PiP toggle.
+- (void)togglePiP {
+    if ([PiPManager.shared isPiPWithVC:self.appSceneVC]) {
+        [PiPManager.shared stopPiP];
+    } else if (self.appSceneVC.isAppRunning) {
+        [PiPManager.shared startPiPWithVC:self.appSceneVC];
+    }
 }
 
 - (void)closeWindow {
