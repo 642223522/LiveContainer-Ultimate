@@ -2044,7 +2044,7 @@ extension LCAppListView {
         }
         // Give the killed guest a beat to die before files go away.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            Self.uninstallApp(
+            LCBuiltInThemeHostBridge.uninstallApp(
                 bundlePath: bundlePath,
                 folderName: app.appInfo.relativeBundlePath ?? "",
                 isShared: app.uiIsShared,

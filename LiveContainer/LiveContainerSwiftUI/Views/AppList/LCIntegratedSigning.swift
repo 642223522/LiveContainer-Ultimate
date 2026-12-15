@@ -18,6 +18,7 @@
 import SwiftUI
 import UIKit
 import Security
+import SideStoreSupport
 
 // MARK: - Shared store access
 
