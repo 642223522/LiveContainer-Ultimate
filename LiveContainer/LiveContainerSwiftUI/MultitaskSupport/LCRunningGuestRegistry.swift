@@ -133,36 +133,38 @@ import UIKit
     // the native WindowGroup scene migrates the guest WITHOUT restarting
     // its process. These registries hand the VC across the two hosts.
 
-    private static var pendingNativeAdoption: [String: AppSceneViewController] = [:]
-    private static var pendingVirtualAdoption: [String: AppSceneViewController] = [:]
+    private static var pendingNativeAdoption: [String: UIViewController] = [:]
+    private static var pendingVirtualAdoption: [String: UIViewController] = [:]
     private static var liveSceneVCs: [String: WeakSceneVC] = [:]
 
     private final class WeakSceneVC {
-        weak var vc: AppSceneViewController?
-        init(_ vc: AppSceneViewController) { self.vc = vc }
+        weak var vc: UIViewController?
+        init(_ vc: UIViewController) { self.vc = vc }
     }
 
-    @objc static func registerSceneVC(_ vc: AppSceneViewController, dataUUID: String) {
+    @objc static func registerSceneVC(_ vc: UIViewController, dataUUID: String) {
         liveSceneVCs[dataUUID] = WeakSceneVC(vc)
     }
 
+    @available(iOS 16.0, *)
     static func sceneVC(dataUUID: String) -> AppSceneViewController? {
-        liveSceneVCs[dataUUID]?.vc
+        liveSceneVCs[dataUUID]?.vc as? AppSceneViewController
     }
 
-    @objc static func stashForNativeAdoption(_ vc: AppSceneViewController, dataUUID: String) {
+    @objc static func stashForNativeAdoption(_ vc: UIViewController, dataUUID: String) {
         pendingNativeAdoption[dataUUID] = vc
     }
 
-    @objc static func takeNativeAdoption(dataUUID: String) -> AppSceneViewController? {
-        pendingNativeAdoption.removeValue(forKey: dataUUID)
+    @available(iOS 16.0, *)
+    static func takeNativeAdoption(dataUUID: String) -> AppSceneViewController? {
+        pendingNativeAdoption.removeValue(forKey: dataUUID) as? AppSceneViewController
     }
 
-    @objc static func stashForVirtualAdoption(_ vc: AppSceneViewController, dataUUID: String) {
+    @objc static func stashForVirtualAdoption(_ vc: UIViewController, dataUUID: String) {
         pendingVirtualAdoption[dataUUID] = vc
     }
 
-    @objc static func takeVirtualAdoption(dataUUID: String) -> AppSceneViewController? {
+    @objc static func takeVirtualAdoption(dataUUID: String) -> UIViewController? {
         pendingVirtualAdoption.removeValue(forKey: dataUUID)
     }
 
@@ -183,6 +185,7 @@ import UIKit
             .filter { $0 != excludingScene && $0.session.role == .windowApplication }
         let hostScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
         guard let rootVC = hostScene?.keyWindow?.rootViewController else { return false }
+        guard #available(iOS 16.0, *) else { return false }
         let decorated = DecoratedAppSceneViewController(windowName: displayName, bundleId: bundleId, dataUUID: dataUUID, rootVC: rootVC)
         // Delegate can be nilled by the window move; re-wire explicitly.
         decorated.appSceneVC.delegate = decorated

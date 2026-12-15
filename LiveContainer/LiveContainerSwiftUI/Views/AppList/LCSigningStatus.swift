@@ -57,11 +57,13 @@ struct LCSigningProfileInfo {
 
     private static func extractPlist(from data: Data) -> [String: Any]? {
         // The plist XML sits inside the CMS blob between <?xml and </plist>.
-        guard let start = data.range(of: Data("<?xml".utf8)),
-              let end = data.range(of: Data("</plist>".utf8)) else {
+        let nsData = data as NSData
+        let start = nsData.range(of: Data("<?xml".utf8))
+        let end = nsData.range(of: Data("</plist>".utf8))
+        guard start.location != NSNotFound, end.location != NSNotFound else {
             return nil
         }
-        let plistData = data.subdata(in: start.lowerBound..<end.upperBound)
+        let plistData = data.subdata(in: start.location..<(end.location + end.length))
         return (try? PropertyListSerialization.propertyList(from: plistData, format: nil)) as? [String: Any]
     }
 }
@@ -124,7 +126,7 @@ struct LCSigningStatusCard: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
+        NavigationView {
             List {
                 Section("签名状态") {
                     if let info {
