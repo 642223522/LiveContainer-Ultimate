@@ -162,9 +162,11 @@ import UIKit
 
     /// Guest VCs in transit virtual→native, plus their decorated shell
     /// kept alive for fallback if the native scene never adopts.
-    private static var pendingNativeAdoptions: [String: (vc: AppSceneViewController, decorated: DecoratedAppSceneViewController)] = [:]
+    // Type-erased to UIViewController: AppSceneVC/Decorated are iOS 16+
+    // and this facade must compile for the iOS 15 deployment target.
+    private static var pendingNativeAdoptions: [String: (vc: UIViewController, decorated: UIViewController)] = [:]
 
-    @objc static func stashSceneVCForNativeAdoption(_ vc: AppSceneViewController, dataUUID: String, decorated: DecoratedAppSceneViewController) {
+    @objc static func stashSceneVCForNativeAdoption(_ vc: UIViewController, dataUUID: String, decorated: UIViewController) {
         pendingNativeAdoptions[dataUUID] = (vc, decorated)
     }
 
@@ -172,7 +174,7 @@ import UIKit
     /// guest instead of launching a new one. Returns nil for fresh launches.
     @available(iOS 16.0, *)
     static func takeNativeAdoption(dataUUID: String) -> AppSceneViewController? {
-        guard let vc = pendingNativeAdoptions.removeValue(forKey: dataUUID)?.vc, vc.isAppRunning else {
+        guard let vc = pendingNativeAdoptions.removeValue(forKey: dataUUID)?.vc as? AppSceneViewController, vc.isAppRunning else {
             return nil
         }
         return vc
@@ -191,8 +193,10 @@ import UIKit
         // put the guest back into its decorated window rather than
         // leaving it windowless.
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
-            if let pending = pendingNativeAdoptions.removeValue(forKey: dataUUID) {
-                pending.decorated.reattachGuestAfterFailedNativeMigration()
+            if #available(iOS 16.0, *),
+               let pending = pendingNativeAdoptions.removeValue(forKey: dataUUID),
+               let decorated = pending.decorated as? DecoratedAppSceneViewController {
+                decorated.reattachGuestAfterFailedNativeMigration()
             }
         }
     }
