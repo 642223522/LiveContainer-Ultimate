@@ -307,7 +307,7 @@ struct MultitaskAppWindow: View {
                 keepAliveOn.toggle()
                 LCWindowMenuFacade.setWindowKeepAlive(keepAliveOn, windowId: appInfo.dataUUID)
             } label: {
-                Label(keepAliveOn ? "后台保活运行 ✓" : "后台保活运行", systemImage: "heart.fill")
+                Label { Text(keepAliveOn ? "后台保活运行 ✓" : "后台保活运行") } icon: { Image(systemName: "heart.fill") }
             }
             Divider()
             Button(role: .destructive) {
