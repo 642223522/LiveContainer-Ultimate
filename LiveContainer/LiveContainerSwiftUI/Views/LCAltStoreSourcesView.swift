@@ -42,6 +42,13 @@ struct AltStoreSourceApp: Identifiable, Hashable {
     /// Custom v10: GitHub Store (HiWiki) entries carry owner/repo; tapping
     /// 获取 opens the GitHub releases flow instead of a direct download.
     var githubRepo: String? = nil
+    /// Custom v18: extra detail fields, shown only when the source
+    /// actually provides them (never fabricated).
+    var category: String? = nil
+    var starCount: Int? = nil
+    var latestTag: String? = nil
+    var publishedDate: Date? = nil
+    var fileSize: Int64? = nil
 }
 
 struct AltStoreSource: Identifiable, Hashable {
@@ -84,6 +91,8 @@ private struct AltStoreSourceAppResponse: Decodable {
     let tintColor: String?
     let screenshotURLs: [String]?
     let versions: [AltStoreSourceAppVersionResponse]?
+    let category: String?
+    let size: Int64?
     
     enum CodingKeys: String, CodingKey {
         case beta
@@ -100,6 +109,8 @@ private struct AltStoreSourceAppResponse: Decodable {
         case tintColor
         case screenshotURLs
         case versions
+        case category
+        case size
     }
 }
 
@@ -456,12 +467,28 @@ enum AltStoreSourceLoader {
             }
             let stars = (row["starCount"] as? NSNumber)?.intValue ?? 0
             let tag = row["latestTag"] as? String ?? ""
+            func rowString(_ keys: [String]) -> String? {
+                for key in keys {
+                    if let value = row[key] as? String, !value.isEmpty { return value }
+                }
+                return nil
+            }
+            func rowInt64(_ keys: [String]) -> Int64? {
+                for key in keys {
+                    if let value = (row[key] as? NSNumber)?.int64Value, value > 0 { return value }
+                }
+                return nil
+            }
+            let rowBundleId = rowString(["bundleId", "bundleIdentifier", "bundleID"])
+            let rowCategory = rowString(["category", "categoryName", "type"])
+            let rowSize = rowInt64(["size", "fileSize", "ipaSize", "downloadSize"])
+            let rowDate = parseDate(rowString(["publishedAt", "releaseDate", "updatedAt", "latestReleaseDate", "versionDate", "date"]))
             var subtitleParts: [String] = [owner]
             if stars > 0 { subtitleParts.append("★ \(stars)") }
             if !tag.isEmpty { subtitleParts.append(tag) }
             apps.append(AltStoreSourceApp(
                 name: repo,
-                bundleIdentifier: "\(owner)/\(repo)",
+                bundleIdentifier: rowBundleId ?? "\(owner)/\(repo)",
                 developerName: owner,
                 subtitle: subtitleParts.joined(separator: " · "),
                 description: row["description"] as? String,
@@ -471,7 +498,12 @@ enum AltStoreSourceLoader {
                 versions: [],
                 latestVersion: nil,
                 isBeta: false,
-                githubRepo: "\(owner)/\(repo)"
+                githubRepo: "\(owner)/\(repo)",
+                category: rowCategory,
+                starCount: stars > 0 ? stars : nil,
+                latestTag: tag.isEmpty ? nil : tag,
+                publishedDate: rowDate,
+                fileSize: rowSize
             ))
         }
         return AltStoreSource(
@@ -544,7 +576,10 @@ enum AltStoreSourceLoader {
             screenshots: (response.screenshotURLs ?? []).compactMap { url(for: $0, baseURL: baseURL) },
             versions: versions,
             latestVersion: latest,
-            isBeta: response.beta ?? false
+            isBeta: response.beta ?? false,
+            category: response.category,
+            publishedDate: latest?.releaseDate,
+            fileSize: response.size ?? latest?.size
         )
     }
     
@@ -1305,6 +1340,46 @@ private struct LCSourceAppBanner: View {
         dynamicColors ? primaryColor.opacity(0.5) : Color("AppBannerBG")
     }
     
+
+    private var hasMetaRows: Bool {
+        (app.developerName?.isEmpty == false) || app.githubRepo != nil
+            || (app.starCount ?? 0) > 0 || (app.latestTag?.isEmpty == false)
+            || app.publishedDate != nil || app.latestVersion?.releaseDate != nil
+    }
+
+    private func metaRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Text("· \(label):")
+                .foregroundStyle(.secondary)
+            Text(value)
+                .textSelection(.enabled)
+        }
+        .font(.subheadline)
+    }
+
+    private var infoDivider: some View {
+        Divider()
+    }
+
+    private func infoRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(label)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
+        }
+        .font(.subheadline)
+        .padding(.vertical, 8)
+    }
+
+    private static func detailDateText(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter.string(from: date)
+    }
+
     private var metadataText: String {
         guard let latest = app.latestVersion else {
             return app.bundleIdentifier
@@ -1495,6 +1570,84 @@ private struct LCSourceAppDetailView: View {
                         Text("该源未提供说明")
                             .foregroundStyle(.secondary)
                     }
+
+                    // Custom v18: rich detail info (reference form) —
+                    // every row only when the source provides it.
+                    if hasMetaRows {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let developer = app.developerName, !developer.isEmpty {
+                                metaRow("开发者", developer)
+                            }
+                            if let repo = app.githubRepo,
+                               let url = URL(string: "https://github.com/\(repo)") {
+                                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                    Text("· GitHub:")
+                                        .foregroundStyle(.secondary)
+                                    Link(url.absoluteString, destination: url)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                .font(.subheadline)
+                            }
+                            if let stars = app.starCount, stars > 0 {
+                                metaRow("收藏星标", "★ \(stars)")
+                            }
+                            if let tag = app.latestTag, !tag.isEmpty {
+                                metaRow("最新版本标签", tag)
+                            }
+                            if let date = app.publishedDate ?? app.latestVersion?.releaseDate {
+                                metaRow("发布时间", Self.detailDateText(date))
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("信息")
+                            .font(.headline)
+                            .padding(.bottom, 8)
+                        infoRow("应用来源", source.name)
+                        infoDivider
+                        infoRow("Bundle ID", app.bundleIdentifier)
+                        if let size = app.fileSize ?? app.latestVersion?.size, size > 0 {
+                            infoDivider
+                            infoRow("文件大小", ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                        }
+                        if let category = app.category, !category.isEmpty {
+                            infoDivider
+                            infoRow("分类", category)
+                        }
+                        if let version = app.latestVersion?.version ?? app.latestTag, !version.isEmpty {
+                            infoDivider
+                            infoRow("版本号", version)
+                        }
+                        if let build = app.latestVersion?.buildVersion, !build.isEmpty {
+                            infoDivider
+                            infoRow("构建版本", build)
+                        }
+                        if let date = app.publishedDate ?? app.latestVersion?.releaseDate {
+                            infoDivider
+                            infoRow("更新时间", Self.detailDateText(date))
+                        }
+                        if app.isBeta {
+                            infoDivider
+                            infoRow("版本类型", "Beta")
+                        }
+                        if let website = source.website {
+                            infoDivider
+                            HStack {
+                                Text("源网站")
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Link(website.host ?? website.absoluteString, destination: website)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .font(.subheadline)
+                            .padding(.vertical, 8)
+                        }
+                    }
+                    .padding()
+                    .background(RoundedRectangle(cornerRadius: 16).fill(Color(uiColor: UIColor.secondarySystemBackground)))
                 }
                 .padding()
             }
