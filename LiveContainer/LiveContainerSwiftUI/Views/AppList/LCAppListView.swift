@@ -2049,10 +2049,11 @@ extension LCAppListView {
                 folderName: app.appInfo.relativeBundlePath ?? "",
                 isShared: app.uiIsShared,
                 presenter: presenter
-            ) { [weak self] success, error in
+            ) { success, error in
                 if !success, let error {
-                    self?.errorInfo = error
-                    self?.errorShow = true
+                    let alert = UIAlertController(title: "删除失败".loc, message: error, preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "lc.common.ok".loc, style: .default))
+                    presenter.present(alert, animated: true)
                 }
             }
         }
