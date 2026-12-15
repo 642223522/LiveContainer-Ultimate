@@ -17,6 +17,16 @@
 
 @end
 
+// Custom v21: headless sign-in facade added to embedded SideStore
+// by SideStorePatches/sidestore-6c257acf-headless-signin.patch.
+// Resolved by name so this framework does not link SideStore types.
+@interface LCHeadlessSignIn : NSObject
++ (void)signInWithEmail:(NSString*)email
+               password:(NSString*)password
+       verificationCode:(void (^)(NSString* prompt, void (^reply)(NSString* _Nullable code)))verificationCode
+             completion:(void (^)(NSString* _Nullable error))completion;
+@end
+
 static LiveProcessSideStoreHandler* handler = nil;
 void installSideStoreHooks(void);
 
@@ -65,6 +75,29 @@ void installSideStoreHooks(void);
         return;
     }
     [self performRefreshForRealWithIdentifier:identifier mangledTypeName:mangledTypeName server:handler.server];
+}
+
+// Custom v21: headless sign-in. Password transits local XPC only
+// and is handed straight to the facade; never logged here.
+- (void)signInWithEmail:(NSString*)email password:(NSString*)password {
+    if(!handler) {
+        return;
+    }
+    Class facade = NSClassFromString(@"LCHeadlessSignIn");
+    if(!facade) {
+        [handler.server signInFinished:@"内嵌 SideStore 缺少无头登录入口，请打开内嵌 SideStore 登录"];
+        return;
+    }
+    [facade signInWithEmail:email
+                   password:password
+           verificationCode:^(NSString* prompt, void (^reply)(NSString* _Nullable code)) {
+               [handler.server requestVerificationCodeWithPrompt:prompt reply:^(NSString* _Nullable code) {
+                   reply(code);
+               }];
+           }
+                 completion:^(NSString* _Nullable error) {
+                     [handler.server signInFinished:error];
+                 }];
 }
 
 @end

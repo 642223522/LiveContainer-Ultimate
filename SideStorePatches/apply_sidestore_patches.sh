@@ -61,6 +61,10 @@ echo "==> Applying SideStore remove-sources-tabs patch (custom: keep only My App
 git -C "$TARGET_DIR" apply --check "$SCRIPT_DIR/sidestore-6c257acf-remove-sources-tabs.patch"
 git -C "$TARGET_DIR" apply "$SCRIPT_DIR/sidestore-6c257acf-remove-sources-tabs.patch"
 
+echo "==> Applying SideStore headless sign-in facade patch (custom v21)"
+git -C "$TARGET_DIR" apply --check "$SCRIPT_DIR/sidestore-6c257acf-headless-signin.patch"
+git -C "$TARGET_DIR" apply "$SCRIPT_DIR/sidestore-6c257acf-headless-signin.patch"
+
 echo "==> Verifying applied diffs"
 git -C "$TARGET_DIR/Dependencies/SideSign" diff --stat
 git -C "$TARGET_DIR" diff --stat

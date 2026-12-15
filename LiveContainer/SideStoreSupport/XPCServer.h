@@ -12,6 +12,9 @@ __attribute__((swift_attr("@Sendable")))
 @protocol RefreshServer
 - (void)updateProgress:(double)value;
 - (void)finish:(NSString*)error;
+// Custom v21: headless sign-in callbacks (host prompts for 2FA code).
+- (void)requestVerificationCodeWithPrompt:(NSString*)prompt reply:(void (^)(NSString* _Nullable code))reply;
+- (void)signInFinished:(NSString*)error;
 - (void)onConnection:(NSXPCConnection*)connection;
 - (void)finishedLaunching;
 - (void)addNotificationRequest:(UNNotificationRequest*)request;
@@ -20,6 +23,9 @@ __attribute__((swift_attr("@Sendable")))
 
 @protocol RefreshClient
 - (void)refreshAllAppsWithIdentifier:(NSString*)identifier mangledTypeName:(NSString *)mangledTypeName;
+// Custom v21: drive embedded SideStore sign-in core headlessly.
+// Password transits local XPC only; never log it.
+- (void)signInWithEmail:(NSString*)email password:(NSString*)password;
 @end
 
 @interface LiveProcessSideStoreHandler : NSObject

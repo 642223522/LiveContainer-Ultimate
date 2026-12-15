@@ -1,0 +1,183 @@
+diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthManager.swift
+--- a/SideStore/Core/Auth/AuthManager.swift
++++ b/SideStore/Core/Auth/AuthManager.swift
+@@ -214,6 +214,179 @@
+         await self.viewContext.perform {
+             self.viewContext.processPendingChanges()
+             self.viewContext.refreshAllObjects()
+         }
+     }
+ }
++
++
++// MARK: - LC headless sign-in facade (custom v21)
++//
++// Lets the LiveContainer host drive the embedded SideStore sign-in
++// core without presenting guest UI. Same account/keychain/cert pool
++// as the embedded SideStore UI; no parallel identity is created.
++// Revocation always keeps existing certificates, resign is never
++// performed, and provisioning/device errors skip instead of
++// blocking login, so an existing certificate is preserved.
++
++final class LCHeadlessSignInHandler: SignInHandler, AnisetteServerHandler, @unchecked Sendable {
++    private let email: String
++    private let password: String
++    private let verificationCodeProvider: (String, @escaping (String?) -> Void) -> Void
++    private var credentialsUsed = false
++    private(set) var lastError: Error?
++
++    init(email: String,
++         password: String,
++         verificationCodeProvider: @escaping (String, @escaping (String?) -> Void) -> Void) {
++        self.email = email
++        self.password = password
++        self.verificationCodeProvider = verificationCodeProvider
++    }
++
++    func credentials() async throws -> (String, String) {
++        // SignInOperation loops back here after a failed attempt.
++        // Surface the real failure instead of retrying silently.
++        if credentialsUsed {
++            throw lastError ?? CancellationError()
++        }
++        credentialsUsed = true
++        return (email, password)
++    }
++
++    func verificationCode(for request: TwoFactorRequest) async throws -> TwoFactorResponse {
++        switch request {
++        case .selectDeliveryMethod(let preferredMode, let phoneNumbers):
++            switch preferredMode {
++            case .trustedDevice:
++                return .requestTrustedDevice
++            case .sms:
++                return .requestSMS(phoneID: phoneNumbers.first?.id ?? "")
++            case .voice:
++                return .requestVoice(phoneID: phoneNumbers.first?.id ?? "")
++            }
++        case .trustedDevice:
++            return await prompt(promptText(request: request, fallback: "请输入发送到你 Apple 设备的 6 位验证码"))
++        case .sms(let phoneNumbers, let activeID, _):
++            let number = phoneNumbers.first(where: { $0.id == activeID })?.number ?? ""
++            let fallback = number.isEmpty
++                ? "请输入短信发送的 6 位验证码"
++                : "请输入短信发送到 \(number) 的 6 位验证码"
++            return await prompt(promptText(request: request, fallback: fallback))
++        case .voice(let phoneNumbers, let activeID, _):
++            let number = phoneNumbers.first(where: { $0.id == activeID })?.number ?? ""
++            let fallback = number.isEmpty
++                ? "请输入电话播报的 6 位验证码"
++                : "请输入电话 \(number) 播报的 6 位验证码"
++            return await prompt(promptText(request: request, fallback: fallback))
++        }
++    }
++
++    private func promptText(request: TwoFactorRequest, fallback: String) -> String {
++        if let error = request.error, !error.isEmpty {
++            return "\(error)\n\(fallback)"
++        }
++        return fallback
++    }
++
++    private func prompt(_ text: String) async -> TwoFactorResponse {
++        let code: String? = await withCheckedContinuation { continuation in
++            verificationCodeProvider(text) { code in
++                continuation.resume(returning: code)
++            }
++        }
++        guard let code, !code.isEmpty else {
++            return .cancel
++        }
++        return .verificationCode(code)
++    }
++
++    func accountRepair(url: URL, message: String) async -> AccountRepairDecision {
++        // Never silently skip account repair/terms headlessly.
++        return .cancel
++    }
++
++    func handleSignInResult(_ result: Result<(ALTAccount, ALTAppleAPISession), Error>) async {
++        if case .failure(let error) = result {
++            lastError = error
++        }
++    }
++
++    func resolveTeam(_ teams: [ALTTeam]) async throws -> ALTTeam {
++        if let freeTeam = teams.first(where: { $0.type == .free }) {
++            return freeTeam
++        }
++        guard let team = teams.first else {
++            throw DeveloperPortalError.noTeams
++        }
++        return team
++    }
++
++    func resolveProvisioningError(_ error: Error) async -> ProvisioningErrorDecision {
++        // Keep the existing certificate; login itself still succeeds.
++        lastError = error
++        return .skip
++    }
++
++    func resolveDeviceRegistrationErrors(_ error: Error) async -> ProvisioningErrorDecision {
++        lastError = error
++        return .skip
++    }
++
++    func resolveRevocation(certificates: [ALTX509Certificate], teamType: ALTTeamType) async throws -> RevokeDecision {
++        return .keepExisting
++    }
++
++    func resolveResign(mismatchReason: CodeSignValidationReason, context: StandaloneOperationContext) async throws -> Bool {
++        return false
++    }
++
++    func resolvePostAuth() async {}
++    func showCertificateSkipAcknowledgment() async {}
++    func showDeviceRegistrationSkipAcknowledgment() async {}
++    func complete() async {}
++
++    func warnOutdatedAnisetteServer() async throws -> Bool {
++        // The host user picked the node explicitly in the signing page.
++        return true
++    }
++}
++
++@objc(LCHeadlessSignIn)
++public final class LCHeadlessSignIn: NSObject {
++    @objc public static func signIn(email: String,
++                                    password: String,
++                                    verificationCode: @escaping (String, @escaping (String?) -> Void) -> Void,
++                                    completion: @escaping (String?) -> Void) {
++        let handler = LCHeadlessSignInHandler(
++            email: email,
++            password: password,
++            verificationCodeProvider: { prompt, reply in
++                verificationCode(prompt, reply)
++            }
++        )
++        Task {
++            do {
++                let dbBackgroundContext = DatabaseManager.shared.persistentContainer.newBackgroundContext()
++                let context = StandaloneOperationContext(
++                    steps: .signIn,
++                    dbBackgroundContext: dbBackgroundContext
++                )
++                let operation = try SignInOperation(
++                    context: context,
++                    signInHandler: handler,
++                    anisetteServerHandler: handler,
++                    skipDeviceRegistration: false,
++                    skipCertificateProvisioning: false,
++                    skipResign: true,
++                    skipHowTos: true
++                )
++                let result = try await operation.execute()
++                _ = result
++                completion(nil)
++            } catch {
++                let message = handler.lastError?.localizedDescription ?? error.localizedDescription
++                completion(message)
++            }
++        }
++    }
++}

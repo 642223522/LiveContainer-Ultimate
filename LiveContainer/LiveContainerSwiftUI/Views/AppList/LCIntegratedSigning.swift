@@ -26,7 +26,22 @@ enum LCSideSharedStore {
     static let jkcoxsonURL = "https://mac-ani.jkcoxson.com"
     static let aniFamilyURL = "https://ani.sidestore.io"
     static let serversSourceURL = "https://servers.sidestore.io/servers.json"
-    static let keychainService = "com.SideStore.SideStore"
+    // Custom v21 fix: embedded SideStore's Keychain service is
+    // Bundle.Info.appbundleIdentifier, which inside the guest is the
+    // HOST bundle id (com.kdt.livecontainer) — proven by the existing
+    // certificate import reading signingCertificate under that
+    // service. v20 queried com.SideStore.SideStore and found nothing.
+    static var keychainServices: [String] {
+        var services: [String] = []
+        if let bundleID = Bundle.main.bundleIdentifier {
+            services.append(bundleID)
+        }
+        if !services.contains("com.kdt.livecontainer") {
+            services.append("com.kdt.livecontainer")
+        }
+        services.append("com.SideStore.SideStore")
+        return services
+    }
 
     static var sideHome: URL { LCPath.docPath.appendingPathComponent("SideStore", isDirectory: true) }
     static var libraryDir: URL { sideHome.appendingPathComponent("Library", isDirectory: true) }
@@ -91,41 +106,57 @@ enum LCSideSharedStore {
     // MARK: Keychain (shared with embedded Side; never reads password)
 
     static func keychainString(account: String) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        for service in keychainServices {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+                kSecReturnData as String: true,
+                kSecMatchLimit as String: kSecMatchLimitOne,
+                kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+            ]
+            var item: CFTypeRef?
+            if SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+               let data = item as? Data,
+               let string = String(data: data, encoding: .utf8) {
+                return string
+            }
+        }
+        return nil
     }
 
     static func keychainExists(account: String) -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: account,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
-        ]
-        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+        for service in keychainServices {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+                kSecMatchLimit as String: kSecMatchLimitOne,
+                kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+            ]
+            if SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess {
+                return true
+            }
+        }
+        return false
     }
 
     @discardableResult
     static func keychainDelete(account: String) -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: account,
-            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
+        var ok = true
+        for service in keychainServices {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+                kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+            ]
+            let status = SecItemDelete(query as CFDictionary)
+            if status != errSecSuccess && status != errSecItemNotFound {
+                ok = false
+            }
+        }
+        return ok
     }
 }
 
@@ -156,7 +187,25 @@ final class LCIntegratedSigningModel: ObservableObject {
     @Published var overrideFields: [String: String] = [:]
     @Published var serverHeadersJSON = "{}"
     @Published var busyMessage: String? = nil
-    @Published var statusMessage: String? = nil
+    @Published var statusMessage: String? = nil {
+        didSet {
+            // Custom v21: every status update also surfaces as a
+            // toast; v20 buried it in the refresh section and remote
+            // sync looked like it did nothing.
+            guard let statusMessage, !statusMessage.isEmpty else { return }
+            toastMessage = statusMessage
+            toastToken += 1
+            let token = toastToken
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                if self.toastToken == token {
+                    self.toastMessage = nil
+                }
+            }
+        }
+    }
+    @Published var toastMessage: String? = nil
+    private var toastToken = 0
 
     @Published var healthLoopback: String? = nil
     @Published var healthAnisette: String? = nil
@@ -184,7 +233,15 @@ final class LCIntegratedSigningModel: ObservableObject {
         accountKnown = accountEmail != nil
         hasCertificate = LCSideSharedStore.keychainExists(account: "signingCertificate")
         hasAdiPb = LCSideSharedStore.keychainExists(account: "adiPb")
-        pairingExists = FileManager.default.fileExists(atPath: LCPath.sideStorePairingFilePath.path)
+        // Custom v21 fix: current SideStore stores pairing files in
+        // guest Documents as PairingFile_Lockdown.plist /
+        // PairingFile_RemoteRP.plist (legacy ALTPairingFile name kept).
+        let guestDocuments = LCSideSharedStore.sideHome.appendingPathComponent("Documents", isDirectory: true)
+        pairingExists = ["ALTPairingFile.mobiledevicepairing",
+                         "PairingFile_Lockdown.plist",
+                         "PairingFile_RemoteRP.plist"].contains {
+            FileManager.default.fileExists(atPath: guestDocuments.appendingPathComponent($0).path)
+        }
 
         seedJkcoxsonIfNeeded()
         let defaults = LCSideSharedStore.loadDefaults()
@@ -342,7 +399,9 @@ final class LCIntegratedSigningModel: ObservableObject {
                 try? encoded.write(to: LCSideSharedStore.serverHeadersFileURL, options: .atomic)
             }
             loadServerHeaders()
-            statusMessage = "已同步远程服务器配置（\(base.host ?? currentServerURL)），点「另存为覆盖项」生效"
+            let clientInfo = json["client_info"] ?? json["clientInfo"] ?? ""
+            let summary = clientInfo.isEmpty ? "" : "：\(clientInfo.prefix(60))"
+            statusMessage = "远程同步成功（\(base.host ?? currentServerURL)）\(summary)，点「另存为覆盖项」生效"
         } catch {
             statusMessage = "同步失败：\(error.localizedDescription)"
         }
@@ -429,8 +488,8 @@ final class LCIntegratedSigningModel: ObservableObject {
         }
         reload()
         statusMessage = keepHeaders
-            ? "adi.pb 已重置（保留覆盖项），已退出登录，证书保留。重新登录走内嵌 SideStore"
-            : "adi.pb 已重置（覆盖项已清），已退出登录，证书保留。重新登录走内嵌 SideStore"
+            ? "adi.pb 已重置（保留覆盖项），已退出登录，证书保留。可在宿主内重新登录"
+            : "adi.pb 已重置（覆盖项已清），已退出登录，证书保留。可在宿主内重新登录"
     }
 
     // MARK: Health check
@@ -479,6 +538,43 @@ final class LCIntegratedSigningModel: ObservableObject {
         }
     }
 
+    // MARK: Headless login (custom v21)
+
+    @Published var signingIn = false
+    @Published var verificationPrompt: String? = nil
+    private var verificationContinuation: CheckedContinuation<String?, Never>? = nil
+
+    func signIn(email: String, password: String) async {
+        guard !signingIn else { return }
+        signingIn = true
+        defer { signingIn = false }
+        statusMessage = "正在登录…"
+        do {
+            try await LCHeadlessSignInClient.signIn(email: email, password: password) { [weak self] prompt in
+                guard let self else { return nil }
+                return await self.requestVerificationCode(prompt: prompt)
+            }
+            statusMessage = "登录成功，与内嵌 SideStore 同一账号"
+            reload()
+        } catch {
+            statusMessage = "登录失败：\(error.localizedDescription)"
+            reload()
+        }
+    }
+
+    private func requestVerificationCode(prompt: String) async -> String? {
+        await withCheckedContinuation { continuation in
+            verificationContinuation = continuation
+            verificationPrompt = prompt
+        }
+    }
+
+    func submitVerificationCode(_ code: String?) {
+        verificationPrompt = nil
+        verificationContinuation?.resume(returning: code)
+        verificationContinuation = nil
+    }
+
     // MARK: Refresh (existing headless intent; shortcut flow untouched)
 
     func refreshAll() async {
@@ -513,10 +609,14 @@ struct LCIntegratedSigningView: View {
     @State private var showResetAdi = false
     @State private var keepHeadersOnReset = true
     @State private var showOverrideEditor = false
+    @State private var loginEmail = ""
+    @State private var loginPassword = ""
+    @State private var verificationCode = ""
 
     var body: some View {
         Form {
             accountSection
+            loginSection
             refreshSection
             anisetteSection
             overrideSection
@@ -525,7 +625,46 @@ struct LCIntegratedSigningView: View {
         }
         .navigationTitle("签名")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { model.reload() }
+        .onAppear {
+            model.reload()
+            if loginEmail.isEmpty, let email = model.accountEmail {
+                loginEmail = email
+            }
+        }
+        .overlay(alignment: .top) {
+            if let toast = model.toastMessage {
+                Text(toast)
+                    .font(.footnote)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .shadow(radius: 6)
+                    .padding(.horizontal, 24)
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: model.toastMessage)
+        .alert("验证码", isPresented: Binding(
+            get: { model.verificationPrompt != nil },
+            set: { if !$0 { model.submitVerificationCode(nil) } }
+        )) {
+            TextField("6 位验证码", text: $verificationCode)
+                .keyboardType(.numberPad)
+                .autocorrectionDisabled()
+            Button("提交") {
+                let code = verificationCode
+                verificationCode = ""
+                model.submitVerificationCode(code.isEmpty ? nil : code)
+            }
+            Button("取消", role: .cancel) {
+                verificationCode = ""
+                model.submitVerificationCode(nil)
+            }
+        } message: {
+            Text(model.verificationPrompt ?? "")
+        }
         .alert(isPresented: $showResetAdi) {
             Alert(
                 title: Text("重置 adi.pb？"),
@@ -564,13 +703,16 @@ struct LCIntegratedSigningView: View {
             if let team = model.profile?.teamName {
                 row("Team", team)
             }
+            if let teamID = model.profile?.teamIdentifier {
+                row("Team ID", teamID)
+            }
             row("签名证书", model.hasCertificate ? "已保存（与内嵌 SideStore 共用）" : "未检测到")
             row("adi.pb", model.hasAdiPb ? "已保存" : "无")
             row("设备配对", model.pairingExists ? "配对文件已就绪" : "未检测到配对文件")
         } header: {
             Text("账号")
         } footer: {
-            Text("与内嵌 SideStore 共用同一账号和证书池，不会新建证书。宿主内登录（免跳客人）下一版做，本版登录走内嵌 SideStore。")
+            Text("与内嵌 SideStore 共用同一账号和证书池，不会新建证书。")
         }
     }
 
@@ -578,7 +720,34 @@ struct LCIntegratedSigningView: View {
         if model.accountKnown {
             return "已登录（与内嵌 SideStore 同一账号）"
         }
-        return "登录请打开内嵌 SideStore，登录后这里同步显示"
+        return "可在下方宿主内登录，或打开内嵌 SideStore 登录"
+    }
+
+    private var loginSection: some View {
+        Section {
+            TextField("Apple ID 邮箱", text: $loginEmail)
+                .keyboardType(.emailAddress)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+            SecureField("密码", text: $loginPassword)
+            Button {
+                let email = loginEmail.trimmingCharacters(in: .whitespaces)
+                let password = loginPassword
+                loginPassword = ""
+                Task { await model.signIn(email: email, password: password) }
+            } label: {
+                HStack {
+                    Label(model.signingIn ? "登录中…" : "登录 Apple ID", systemImage: "person.badge.key")
+                    Spacer()
+                    if model.signingIn { ProgressView() }
+                }
+            }
+            .disabled(model.signingIn || loginEmail.isEmpty || loginPassword.isEmpty)
+        } header: {
+            Text("宿主内登录")
+        } footer: {
+            Text("直接驱动内嵌 SideStore 登录核心，不跳客人界面；与内嵌 SideStore 同一账号和证书池，不新建证书、不吊销现有证书。密码只在本机内传递，不记录。")
+        }
     }
 
     private var refreshSection: some View {
@@ -738,7 +907,7 @@ struct LCIntegratedSigningView: View {
                 Label("打开内嵌 SideStore（登录 / 救急）", systemImage: "wrench.and.screwdriver")
             }
         } footer: {
-            Text("内嵌 SideStore 保留不删。宿主内直接登录下一版（v21）做。")
+            Text("内嵌 SideStore 保留不删，登录或刷新出问题时走这里救急。")
         }
     }
 

@@ -67,8 +67,23 @@ public struct RefreshAllAppsIntent: AppIntent, CustomIntentMigratedAppIntent, Pr
 }
 
 
+/// Custom v21: host entry point for headless embedded-SideStore
+/// sign-in. Password transits local XPC only; never logged here.
+public enum LCHeadlessSignInClient {
+    public static func signIn(email: String,
+                              password: String,
+                              verificationCode: @escaping (String) async -> String?) async throws {
+        try await RefreshHandler.shared.startSignIn(email: email,
+                                                    password: password,
+                                                    verificationCode: verificationCode)
+    }
+}
+
 class RefreshHandler: NSObject, RefreshServer {
     var c: UnsafeContinuation<(), any Error>? = nil
+    var signInContinuation: UnsafeContinuation<(), any Error>? = nil
+    var verificationCodeHandler: ((String) async -> String?)? = nil
+    let signInLock = NSLock()
     var launchContinuation: UnsafeContinuation<(), any Error>? = nil
     var progress: Progress? = nil
     var listener: NSXPCListener? = nil
@@ -87,7 +102,17 @@ class RefreshHandler: NSObject, RefreshServer {
         if c != nil {
             throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Another refresh task is in progress."])
         }
-        
+
+        try await ensureSideStoreLaunched()
+        self.client?.refreshAllApps(withIdentifier: identifier, mangledTypeName: mangledName)
+
+        try await withUnsafeThrowingContinuation { c in
+            self.c = c
+        }
+    }
+
+    // Custom v21: shared LiveProcess launch for refresh and sign-in.
+    func ensureSideStoreLaunched() async throws {
         if listener == nil {
             guard let listener = startAnonymousListener(self) else {
                 return
@@ -134,6 +159,7 @@ class RefreshHandler: NSObject, RefreshServer {
             ext.setRequestInterruptionBlock { uuid in
                 self.c?.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Built-in SideStore quit unexpectedly"]))
                 self.c = nil
+                self.resumeSignIn(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Built-in SideStore quit unexpectedly"]))
                 self.sideStorePid = 0
                 self.launchContinuation = nil
             }
@@ -152,14 +178,66 @@ class RefreshHandler: NSObject, RefreshServer {
                 }
             }
         }
-        self.client?.refreshAllApps(withIdentifier: identifier, mangledTypeName: mangledName)
-        
-        try await withUnsafeThrowingContinuation { c in
-            self.c = c
-        }
-        
     }
-    
+
+    // Custom v21: headless sign-in through the embedded SideStore
+    // core. Password transits local XPC only; never logged here.
+    func startSignIn(email: String,
+                     password: String,
+                     verificationCode: @escaping (String) async -> String?) async throws {
+        if c != nil || signInContinuation != nil {
+            throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "已有刷新或登录任务在进行中"])
+        }
+        try await ensureSideStoreLaunched()
+        guard let client else {
+            throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "内嵌 SideStore 未就绪，请打开内嵌 SideStore 登录"])
+        }
+        verificationCodeHandler = verificationCode
+        defer { verificationCodeHandler = nil }
+        try await withUnsafeThrowingContinuation { (continuation: UnsafeContinuation<(), any Error>) in
+            signInLock.lock()
+            signInContinuation = continuation
+            signInLock.unlock()
+            // Store the continuation before dispatching so an
+            // immediate failure reply cannot be lost.
+            client.signIn(withEmail: email, password: password)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 300) { [weak self] in
+                self?.resumeSignIn(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "登录超时，请重试或打开内嵌 SideStore 登录"]))
+            }
+        }
+    }
+
+    func resumeSignIn(throwing error: Error?) {
+        signInLock.lock()
+        let continuation = signInContinuation
+        signInContinuation = nil
+        signInLock.unlock()
+        guard let continuation else { return }
+        if let error {
+            continuation.resume(throwing: error)
+        } else {
+            continuation.resume()
+        }
+    }
+
+    func requestVerificationCode(withPrompt prompt: String, reply: @escaping (String?) -> Void) {
+        guard let verificationCodeHandler else {
+            reply(nil)
+            return
+        }
+        Task {
+            reply(await verificationCodeHandler(prompt))
+        }
+    }
+
+    func signInFinished(_ error: String?) {
+        if let error {
+            resumeSignIn(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: error]))
+        } else {
+            resumeSignIn(throwing: nil)
+        }
+    }
+
     func updateProgress(_ value: Double) {
         progress?.completedUnitCount = Int64(value*100)
     }
