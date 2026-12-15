@@ -110,11 +110,31 @@ struct AppSceneViewSwiftUI: UIViewControllerRepresentable {
     }
     
     func makeUIViewController(context: Context) -> UIViewController {
+        // Custom v15: live virtual→native migration — adopt the
+        // in-transit guest VC (same process) instead of launching anew.
+        if let adopted = LCWindowMenuFacade.takeNativeAdoption(dataUUID: dataUUID) {
+            adopted.delegate = context.coordinator
+            context.coordinator.sceneVC = adopted
+            LCWindowMenuFacade.registerSceneVC(adopted, dataUUID: dataUUID)
+            adopted.view.translatesAutoresizingMaskIntoConstraints = true
+            adopted.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            adopted.finishRehost()
+            let pid = adopted.pid
+            DispatchQueue.main.async {
+                self.onAppInitialize(pid, nil)
+            }
+            return adopted
+        }
         let vc = AppSceneViewController(bundleId: bundleId, dataUUID: dataUUID, delegate: context.coordinator)!
         context.coordinator.sceneVC = vc
         LCWindowMenuFacade.registerSceneVC(vc, dataUUID: dataUUID)
         return vc
     }
+
+    // Custom v15: on live return-to-virtual the guest VC has already
+    // been re-parented into a decorated window; dismantling this
+    // representable must not tear it down.
+    static func dismantleUIViewController(_ vc: UIViewController, coordinator: Coordinator) {}
 
     func updateUIViewController(_ vc: UIViewController, context: Context) {
         if let vc = vc as? AppSceneViewController {
@@ -212,8 +232,8 @@ struct MultitaskAppWindow: View {
                     }
                 }
         } else if isMigrating {
-            // Custom v14: mode switch in progress — guest relaunching
-            // as a virtual window; this scene is being destroyed.
+            // Custom v15: live return-to-virtual in progress; this
+            // native scene is being destroyed, guest keeps running.
             Color.clear.ignoresSafeArea(.all, edges: .all)
         } else {
             VStack {
@@ -254,7 +274,7 @@ struct MultitaskAppWindow: View {
         }
     }
     
-    /// Custom v14: native-window menu attached directly to the guest
+    /// Custom v14/v15: native-window menu attached directly to the guest
     /// window (UIKit button pinned inside the window's top-trailing
     /// corner, menu anchored to it). v13's SwiftUI Menu overlay
     /// collapsed into an icon-only capsule on device; user call:
@@ -283,25 +303,30 @@ struct MultitaskAppWindow: View {
             onRestart: { restartNativeGuest(appInfo: appInfo) }
         )
         .fixedSize()
-        .padding(.top, 8)
-        .padding(.trailing, 8)
+        // Custom v15: sit BELOW the system window title bar — at 8pt
+        // the button was mostly hidden under it on device, showing
+        // only a tiny capsule sliver （藏起来了）.
+        .padding(.top, 56)
+        .padding(.trailing, 12)
     }
 
-    /// Native → virtual switch by restart (v13 live migration
-    /// black-screened on device): terminate guest, destroy this
-    /// scene, facade relaunches same guest/data as decorated window.
+    /// Native → virtual LIVE rehost (no restart): same guest VC gets
+    /// wrapped in a decorated floating window on the main scene, then
+    /// this native scene is destroyed. If no host scene exists the
+    /// guest stays put — no white-screen path.
     private func switchToVirtualWindow(appInfo: MultitaskAppInfo) {
         guard !isMigrating, let vc = LCWindowMenuFacade.sceneVC(dataUUID: appInfo.dataUUID), vc.isAppRunning else { return }
-        isMigrating = true
         if PiPManager.shared!.isPiP(withVC: vc) {
             PiPManager.shared!.stopPiP()
         }
-        let oldPid = Int32(pid)
         let currentScene = sceneDelegate.window?.windowScene
-        vc.terminate()
+        vc.prepareForRehost(toNative: false)
+        guard LCWindowMenuFacade.switchGuestToVirtualLive(displayName: appInfo.displayName, bundleId: appInfo.bundleId, dataUUID: appInfo.dataUUID, vc: vc, excludingScene: currentScene) else {
+            vc.finishRehost()
+            return
+        }
+        isMigrating = true
         MultitaskWindowManager.appDict.removeValue(forKey: appInfo.dataUUID)
-        MultitaskDockManager.shared.removeRunningApp(appInfo.dataUUID)
-        LCWindowMenuFacade.switchGuestToVirtual(displayName: appInfo.displayName, bundleId: appInfo.bundleId, dataUUID: appInfo.dataUUID, pid: oldPid, keepAlive: keepAliveOn, excludingScene: currentScene)
         requestSceneDestruction(isManual: true)
     }
 
@@ -464,15 +489,31 @@ struct NativeWindowMenuButton: UIViewRepresentable {
         var config = UIButton.Configuration.filled()
         config.title = "菜单"
         config.image = UIImage(systemName: "ellipsis.circle")
-        config.imagePadding = 4
+        config.imagePadding = 5
         config.cornerStyle = .capsule
-        config.baseBackgroundColor = UIColor.black.withAlphaComponent(0.45)
+        config.baseBackgroundColor = UIColor.black.withAlphaComponent(0.55)
         config.baseForegroundColor = .white
-        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12)
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
+            var attrs = attrs
+            attrs.font = .systemFont(ofSize: 15, weight: .semibold)
+            return attrs
+        }
+        config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14)
         let button = UIButton(configuration: config)
         button.showsMenuAsPrimaryAction = true
         button.menu = buildMenu()
+        button.accessibilityLabel = "窗口菜单"
+        button.layer.shadowColor = UIColor.black.cgColor
+        button.layer.shadowOpacity = 0.25
+        button.layer.shadowRadius = 6
+        button.layer.shadowOffset = CGSize(width: 0, height: 2)
         return button
+    }
+
+    // Custom v15: explicit ideal size — the representable was sized
+    // down to a tiny icon capsule on device.
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIButton, context: Context) -> CGSize? {
+        CGSize(width: 88, height: 40)
     }
 
     func updateUIView(_ button: UIButton, context: Context) {
@@ -480,7 +521,7 @@ struct NativeWindowMenuButton: UIViewRepresentable {
     }
 
     private func buildMenu() -> UIMenu {
-        let switchItem = UIAction(title: "收回小窗（重启应用）", image: UIImage(systemName: "rectangle.on.rectangle")) { _ in onSwitchToVirtual() }
+        let switchItem = UIAction(title: "收回小窗", image: UIImage(systemName: "rectangle.on.rectangle")) { _ in onSwitchToVirtual() }
         let copyItem = UIAction(title: "复制 PID (\(pid))", image: UIImage(systemName: "doc.on.doc")) { _ in onCopyPid() }
         let jitItem = UIAction(title: "StikDebug JIT", image: UIImage(systemName: "bolt.fill")) { _ in onJIT() }
         let pipItem = UIAction(title: "系统画中画 (PiP)", image: UIImage(systemName: "pip.enter")) { _ in onPiP() }

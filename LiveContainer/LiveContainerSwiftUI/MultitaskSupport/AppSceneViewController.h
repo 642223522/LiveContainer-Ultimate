@@ -45,8 +45,14 @@ API_AVAILABLE(ios(16.0))
 - (void)openURLScheme:(NSString *)urlString;
 - (void)handleStatusBarTapAction:(UIAction *)action;
 - (BOOL)usesHostingControllerAPI;
-// Custom v13: live window-mode migration (virtual ⇄ native). Re-registers
-// scene-settings diffs on the new host window scene and flips the
-// native/virtual status-bar behaviour without restarting the guest.
+// Custom v15: live window-mode migration (virtual ⇄ native), Gnoix-style
+// rehosting of the SAME scene VC (guest process keeps running).
+@property(nonatomic) BOOL isNativeWindow;
+// Prepare to be detached from the current host and re-attached in the
+// target mode: flips status-bar behaviour, resets scale/transform,
+// forces foreground scene settings. While rehosting, view removal does
+// not nil the delegate or unregister settings diffs permanently.
+- (void)prepareForRehostToNative:(BOOL)native;
+- (void)finishRehost;
 @end
 

@@ -18,8 +18,9 @@
 @property int resizeDebounceToken;
 @property CFTimeInterval lastResizeRequestTime;
 @property CGPoint normalizedOrigin;
-@property bool isNativeWindow;
 @property NSUUID* identifier;
+@property(nonatomic) BOOL isRehosting;
+@property(nonatomic, weak) UIWindowScene *registeredWindowScene;
 @end
 
 @interface AppSceneViewController()
@@ -40,14 +41,6 @@
     self.scaleRatio = 1.0;
     self.isAppTerminationCleanUpCalled = false;
     self.isNativeWindow = [NSUserDefaults.lcSharedDefaults integerForKey:@"LCMultitaskMode" ] == 1;
-    // Custom v14: per-launch mode override set by window-mode switch
-    // (restart-based), consumed once so global default stays untouched.
-    NSString *modeOverrideKey = [@"LCWindowModeOverride." stringByAppendingString:dataUUID ?: @""];
-    id modeOverride = [NSUserDefaults.lcSharedDefaults objectForKey:modeOverrideKey];
-    if (modeOverride) {
-        self.isNativeWindow = [modeOverride boolValue];
-        [NSUserDefaults.lcSharedDefaults removeObjectForKey:modeOverrideKey];
-    }
     
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -255,7 +248,70 @@
     self.contentView.layer.anchorPoint = CGPointMake(0, 0);
     self.contentView.layer.position = CGPointMake(0, 0);
     
-    [self.view.window.windowScene _registerSettingsDiffActionArray:@[self] forKey:self.sceneID];
+    [self registerSettingsDiffOnWindowScene:self.view.window.windowScene];
+}
+
+- (void)registerSettingsDiffOnWindowScene:(UIWindowScene *)windowScene {
+    if (!windowScene || !self.sceneID) return;
+    if (self.registeredWindowScene == windowScene) return;
+    [self unregisterSettingsDiff];
+    [windowScene _registerSettingsDiffActionArray:@[self] forKey:self.sceneID];
+    self.registeredWindowScene = windowScene;
+}
+
+- (void)unregisterSettingsDiff {
+    if (self.registeredWindowScene && self.sceneID) {
+        [self.registeredWindowScene _unregisterSettingsDiffActionArrayForKey:self.sceneID];
+    }
+    self.registeredWindowScene = nil;
+}
+
+// Custom v15: Gnoix-style live rehost. The guest process and its
+// FBScene stay alive; only the host window changes. v13 failed on
+// device because viewDidMoveToWindow nilled the delegate (settings
+// forwarding died) and settings-diff registration stayed on the old
+// host scene. Here rehosting keeps the delegate, re-registers diffs
+// on the new scene (viewDidMoveToWindow), and pushes foreground /
+// status-bar settings for the target mode.
+- (void)prepareForRehostToNative:(BOOL)native {
+    self.isRehosting = YES;
+    self.isNativeWindow = native;
+    self.scaleRatio = 1.0;
+    self.shouldSkipDebounceOnce = YES;
+    if (self.contentView) {
+        self.contentView.transform = CGAffineTransformIdentity;
+        if (self.contentView.layer) {
+            self.contentView.layer.sublayerTransform = CATransform3DIdentity;
+        }
+        self.contentView.autoresizingMask = native
+            ? (UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight)
+            : UIViewAutoresizingNone;
+    }
+    if (self.presenter) {
+        if ([self.presenter respondsToSelector:@selector(activate)]) {
+            [self.presenter activate];
+        }
+        [self.presenter.scene updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
+            settings.foreground = YES;
+            settings.deactivationReasons = 0;
+            settings.statusBarDisabled = !native;
+        }];
+    }
+}
+
+- (void)finishRehost {
+    self.isRehosting = NO;
+    [self registerSettingsDiffOnWindowScene:self.view.window.windowScene];
+    if (self.presenter) {
+        BOOL native = self.isNativeWindow;
+        [self.presenter.scene updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
+            settings.foreground = YES;
+            settings.deactivationReasons = 0;
+            settings.statusBarDisabled = !native;
+        }];
+    }
+    self.shouldSkipDebounceOnce = YES;
+    [self.view setNeedsLayout];
 }
 
 - (void)terminate {
@@ -425,10 +481,12 @@
 
 - (void)viewDidMoveToWindow:(UIWindow *)newWindow shouldAppearOrDisappear:(BOOL)appear {
     [super viewDidMoveToWindow:newWindow shouldAppearOrDisappear:appear];
-    if(!newWindow) {
-        if(self.sceneID) {
-            [self.view.window.windowScene _unregisterSettingsDiffActionArrayForKey:self.sceneID];
-        }
+    if (newWindow) {
+        // Custom v15: (re)register settings diffs on the scene we now
+        // live in — essential after a live virtual⇄native rehost.
+        [self registerSettingsDiffOnWindowScene:newWindow.windowScene];
+    } else if (!self.isRehosting) {
+        [self unregisterSettingsDiff];
         self.delegate = nil;
     }
 }

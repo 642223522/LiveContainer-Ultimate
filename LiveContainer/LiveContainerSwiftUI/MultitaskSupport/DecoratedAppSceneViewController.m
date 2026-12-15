@@ -25,21 +25,36 @@
 @property(nonatomic) UIImageView* titleIconView;
 @property(nonatomic) NSLayoutConstraint* titleWidthConstraint;
 @property(nonatomic) BOOL isMigratingToNative;
+@property(nonatomic, weak) UIViewController* rootVC;
 @property(nonatomic) BOOL titleBarWasNarrow;
 @end
 
 @implementation DecoratedAppSceneViewController
 - (instancetype)initWindowName:(NSString*)windowName bundleId:(NSString*)bundleId dataUUID:(NSString*)dataUUID rootVC:(UIViewController*)rootVC {
+    return [self initWindowName:windowName bundleId:bundleId dataUUID:dataUUID rootVC:rootVC existingSceneVC:nil];
+}
+
+- (instancetype)initWindowName:(NSString*)windowName bundleId:(NSString*)bundleId dataUUID:(NSString*)dataUUID rootVC:(UIViewController*)rootVC existingSceneVC:(AppSceneViewController*)existingSceneVC {
     self = [super initWithNibName:nil bundle:nil];
     self.view = [[UIStackView alloc] initWithFrame:self.view.frame];
     [MultitaskDockManager.shared.windowHostingView addSubview:self.view];
     [rootVC addChildViewController:self];
-    
+    _rootVC = rootVC;
+
     _dataUUID = dataUUID;
     _bundleId = bundleId;
     _scaleRatio = 1.0;
-    _isMaximized = [NSUserDefaults.lcUserDefaults boolForKey:@"LCLaunchMultitaskMaximized"];
-    _appSceneVC = [[AppSceneViewController alloc] initWithBundleId:bundleId dataUUID:dataUUID delegate:self];
+    _isMaximized = existingSceneVC ? NO : [NSUserDefaults.lcUserDefaults boolForKey:@"LCLaunchMultitaskMaximized"];
+    if (existingSceneVC) {
+        // Custom v15: live rehost back into a virtual window — same
+        // guest process, just a new decorated shell around it.
+        _appSceneVC = existingSceneVC;
+        _appSceneVC.delegate = self;
+        [_appSceneVC prepareForRehostToNative:NO];
+        _pid = _appSceneVC.pid;
+    } else {
+        _appSceneVC = [[AppSceneViewController alloc] initWithBundleId:bundleId dataUUID:dataUUID delegate:self];
+    }
     self.title = windowName;
     [self setupDecoratedView];
     
@@ -108,7 +123,10 @@
     doubleTap.numberOfTapsRequired = 2;
     [self.navigationBar addGestureRecognizer:doubleTap];
     // Custom v12: running registry (virtual mode); pid filled in on init.
-    [LCRunningGuestRegistry.shared registerGuestWithDataUUID:dataUUID pid:0];
+    [LCRunningGuestRegistry.shared registerGuestWithDataUUID:dataUUID pid:existingSceneVC ? _appSceneVC.pid : 0];
+    if (existingSceneVC) {
+        [_appSceneVC finishRehost];
+    }
     // Custom v12: restore frame handed off by an explicit restart.
     CGRect savedFrame = [LCWindowMenuFacade consumeWindowFrameWithDataUUID:dataUUID];
     if (!CGRectIsEmpty(savedFrame) && !_isMaximized) {
@@ -184,15 +202,7 @@
     self.view.layer.borderWidth = _isMaximized ? 0.0 : 1.0;
     self.view.layer.borderColor = UIColor.secondarySystemBackgroundColor.CGColor;
     
-    [self addChildViewController:_appSceneVC];
-    [self.view insertSubview:_appSceneVC.view atIndex:0];
-    _appSceneVC.view.translatesAutoresizingMaskIntoConstraints = NO;
-    
-    [self updateVerticalConstraints];
-    [NSLayoutConstraint activateConstraints:@[
-        [_appSceneVC.view.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [_appSceneVC.view.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor]
-    ]];
+    [self attachGuestView];
     
     
     NSUserDefaults *defaults = NSUserDefaults.lcSharedDefaults;
@@ -202,6 +212,41 @@
 }
 
 
+
+- (void)attachGuestView {
+    [self addChildViewController:_appSceneVC];
+    [self.view insertSubview:_appSceneVC.view atIndex:0];
+    _appSceneVC.view.translatesAutoresizingMaskIntoConstraints = NO;
+    [self updateVerticalConstraints];
+    [NSLayoutConstraint activateConstraints:@[
+        [_appSceneVC.view.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [_appSceneVC.view.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor]
+    ]];
+    [_appSceneVC didMoveToParentViewController:self];
+}
+
+// Custom v15: native window never adopted the guest (scene request
+// failed) — restore the decorated window around the still-running guest.
+- (void)reattachGuestAfterFailedNativeMigration {
+    self.isMigratingToNative = NO;
+    if (!self.view.superview) {
+        [MultitaskDockManager.shared.windowHostingView addSubview:self.view];
+    }
+    if (!self.parentViewController && self.rootVC) {
+        [self.rootVC addChildViewController:self];
+        [self didMoveToParentViewController:self.rootVC];
+    }
+    [_appSceneVC prepareForRehostToNative:NO];
+    [self attachGuestView];
+    [_appSceneVC finishRehost];
+    [MultitaskDockManager.shared addRunningApp:self.title appUUID:self.dataUUID view:self.view];
+}
+
+- (void)dealloc {
+    @try {
+        [NSUserDefaults.lcSharedDefaults removeObserver:self forKeyPath:@"LCMultitaskBottomWindowBar"];
+    } @catch (__unused NSException *e) {}
+}
 
 // Custom v12: Gnoix-style title view — app icon, green status dot,
 // name and current scale percentage.
@@ -313,9 +358,9 @@
     [items addObject:jit];
 
     // Custom v14: switch this guest into a native system window.
-    // Restart-based (v13 live migration black-screened on device);
+    // Live rehost, no restart (v15, Gnoix-style same-VC adoption);
     // label says so honestly.
-    UIAction *toNative = [UIAction actionWithTitle:@"切换到原生分屏（重启应用）" image:[UIImage systemImageNamed:@"rectangle.split.2x1"] identifier:nil handler:^(UIAction *action) {
+    UIAction *toNative = [UIAction actionWithTitle:@"在独立系统窗口打开（原生分屏）" image:[UIImage systemImageNamed:@"rectangle.split.2x1"] identifier:nil handler:^(UIAction *action) {
         [weakSelf switchToNativeWindow];
     }];
     toNative.attributes = (running && UIApplication.sharedApplication.supportsMultipleScenes) ? 0 : UIMenuElementAttributesDisabled;
@@ -470,10 +515,7 @@
     [self applyScale:slider.value];
 }
 
-// Custom v14: virtual → native switch by restart. Close as manual
-// termination (auto-restart does not fire), facade waits for the old
-// pid to die then fresh-launches the same guest/data natively.
-// Per-window keep-alive is preserved across the switch.
+// Custom v15: virtual → native LIVE switch (no restart).
 - (void)switchToNativeWindow {
     if (self.isMigratingToNative || !self.appSceneVC.isAppRunning) return;
     if (!UIApplication.sharedApplication.supportsMultipleScenes) return;
@@ -481,15 +523,23 @@
     NSString *dataUUID = self.dataUUID;
     NSString *bundleId = self.bundleId;
     NSString *displayName = self.title;
-    int32_t pid = self.appSceneVC.pid;
-    BOOL keepAliveOn = [LCWindowMenuFacade isWindowKeepAlive:dataUUID];
     if ([PiPManager.shared isPiPWithVC:self.appSceneVC]) {
         [PiPManager.shared stopPiP];
     }
-    [self closeWindow];
-    // Facade re-applies keep-alive after old pid death (exit handler
-    // clears it), then relaunches natively.
-    [LCWindowMenuFacade switchGuestToNativeWithDisplayName:displayName bundleId:bundleId dataUUID:dataUUID pid:pid keepAlive:keepAliveOn];
+    // Custom v15: LIVE migration — detach the same guest scene VC and
+    // hand it to the native SwiftUI window for adoption. Guest process
+    // keeps running; registry/keep-alive (keyed by dataUUID) untouched.
+    // Facade keeps this shell for fallback if adoption never happens.
+    [_appSceneVC prepareForRehostToNative:YES];
+    [LCWindowMenuFacade stashSceneVCForNativeAdoption:_appSceneVC dataUUID:dataUUID decorated:self];
+    [_appSceneVC willMoveToParentViewController:nil];
+    [_appSceneVC.view removeFromSuperview];
+    [_appSceneVC removeFromParentViewController];
+    [self.view removeFromSuperview];
+    [self willMoveToParentViewController:nil];
+    [self removeFromParentViewController];
+    [MultitaskDockManager.shared removeRunningApp:dataUUID];
+    [LCWindowMenuFacade openNativeWindowForAdoptionWithDisplayName:displayName bundleId:bundleId dataUUID:dataUUID];
 }
 
 // Custom: title-bar PiP toggle.
