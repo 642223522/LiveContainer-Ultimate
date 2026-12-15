@@ -57,7 +57,6 @@ struct AppSceneViewSwiftUI: UIViewControllerRepresentable {
         let onExit: () -> Void
         let onAppInitialize: (Int32, Error?) -> Void
         weak var sceneVC: AppSceneViewController?
-        var didPrepareAdoption = false
         init(onAppInitialize: @escaping (Int32, Error?) -> Void, onExit: @escaping () -> Void) {
             self.onAppInitialize = onAppInitialize
             self.onExit = onExit
@@ -111,17 +110,6 @@ struct AppSceneViewSwiftUI: UIViewControllerRepresentable {
     }
     
     func makeUIViewController(context: Context) -> UIViewController {
-        // Custom v13: adopt a guest migrated live from a virtual window
-        // (same AppSceneVC / LiveProcess request — no guest restart).
-        if let adopted = LCWindowMenuFacade.takeNativeAdoption(dataUUID: dataUUID) {
-            adopted.delegate = context.coordinator
-            context.coordinator.sceneVC = adopted
-            LCWindowMenuFacade.registerSceneVC(adopted, dataUUID: dataUUID)
-            DispatchQueue.main.async {
-                onAppInitialize(adopted.pid, nil)
-            }
-            return adopted
-        }
         let vc = AppSceneViewController(bundleId: bundleId, dataUUID: dataUUID, delegate: context.coordinator)!
         context.coordinator.sceneVC = vc
         LCWindowMenuFacade.registerSceneVC(vc, dataUUID: dataUUID)
@@ -130,14 +118,6 @@ struct AppSceneViewSwiftUI: UIViewControllerRepresentable {
 
     func updateUIViewController(_ vc: UIViewController, context: Context) {
         if let vc = vc as? AppSceneViewController {
-            // Adoption finishing: once in the native window, re-wire the
-            // delegate (window moves can nil it) and scene settings.
-            if !context.coordinator.didPrepareAdoption, vc.view.window != nil, vc.pid > 0 {
-                context.coordinator.didPrepareAdoption = true
-                vc.delegate = context.coordinator
-                vc.prepareForWindowMigration(toNative: true)
-                context.coordinator.appSceneVCWillActivateScene(vc)
-            }
             if !show && !isMigrating {
                 vc.terminate()
             }
@@ -216,7 +196,7 @@ struct MultitaskAppWindow: View {
                 }
             }
             
-        } else if (skipTerminatedScreen || backgroundAutoRestart || crashAutoReconnect) && isVirtualWindowMode, appInfo != nil {
+        } else if !isMigrating && (skipTerminatedScreen || backgroundAutoRestart || crashAutoReconnect) && isVirtualWindowMode, appInfo != nil {
             Color.clear
                 .ignoresSafeArea(.all, edges: .all)
                 .onAppear {
@@ -231,6 +211,10 @@ struct MultitaskAppWindow: View {
                         }
                     }
                 }
+        } else if isMigrating {
+            // Custom v14: mode switch in progress — guest relaunching
+            // as a virtual window; this scene is being destroyed.
+            Color.clear.ignoresSafeArea(.all, edges: .all)
         } else {
             VStack {
                 Text("lc.multitaskAppWindow.appTerminated".loc)
@@ -270,29 +254,20 @@ struct MultitaskAppWindow: View {
         }
     }
     
-    /// Custom v13: native-window menu, unified with the virtual window
-    /// menu. Includes 收回小窗 (live migration back to a virtual window —
-    /// the direction Gnoix doesn't offer).
+    /// Custom v14: native-window menu attached directly to the guest
+    /// window (UIKit button pinned inside the window's top-trailing
+    /// corner, menu anchored to it). v13's SwiftUI Menu overlay
+    /// collapsed into an icon-only capsule on device; user call:
+    /// remove the floating layer, stick it on the app. Full labels.
     @ViewBuilder
     private func nativeWindowMenu(appInfo: MultitaskAppInfo) -> some View {
-        Menu {
-            Button {
-                migrateToVirtualWindow(appInfo: appInfo)
-            } label: {
-                Label("收回小窗（虚拟窗口）", systemImage: "rectangle.on.rectangle")
-            }
-            Divider()
-            Button {
-                UIPasteboard.general.string = String(pid)
-            } label: {
-                Label("复制 PID (\(pid))", systemImage: "doc.on.doc")
-            }
-            Button {
-                LCWindowMenuFacade.openJIT(pid: Int32(pid))
-            } label: {
-                Label("StikDebug JIT", systemImage: "bolt.fill")
-            }
-            Button {
+        NativeWindowMenuButton(
+            pid: pid,
+            keepAliveOn: keepAliveOn,
+            onSwitchToVirtual: { switchToVirtualWindow(appInfo: appInfo) },
+            onCopyPid: { UIPasteboard.general.string = String(pid) },
+            onJIT: { LCWindowMenuFacade.openJIT(pid: Int32(pid)) },
+            onPiP: {
                 if let vc = LCWindowMenuFacade.sceneVC(dataUUID: appInfo.dataUUID) {
                     if PiPManager.shared!.isPiP(withVC: vc) {
                         PiPManager.shared!.stopPiP()
@@ -300,47 +275,33 @@ struct MultitaskAppWindow: View {
                         PiPManager.shared!.startPiP(withVC: vc)
                     }
                 }
-            } label: {
-                Label("系统画中画 (PiP)", systemImage: "pip.enter")
-            }
-            Button {
+            },
+            onToggleKeepAlive: {
                 keepAliveOn.toggle()
                 LCWindowMenuFacade.setWindowKeepAlive(keepAliveOn, windowId: appInfo.dataUUID)
-            } label: {
-                Label { Text(keepAliveOn ? "后台保活运行 ✓" : "后台保活运行") } icon: { Image(systemName: "heart.fill") }
-            }
-            Divider()
-            Button(role: .destructive) {
-                restartNativeGuest(appInfo: appInfo)
-            } label: {
-                Label("重启进程", systemImage: "arrow.clockwise")
-            }
-        } label: {
-            Image(systemName: "ellipsis.circle.fill")
-                .font(.system(size: 26))
-                .foregroundStyle(.white, .black.opacity(0.45))
-                .padding(10)
-        }
+            },
+            onRestart: { restartNativeGuest(appInfo: appInfo) }
+        )
+        .fixedSize()
+        .padding(.top, 8)
+        .padding(.trailing, 8)
     }
 
-    /// Native → virtual live migration: stash the same AppSceneVC, let
-    /// the decorated window adopt it, then destroy this scene WITHOUT
-    /// terminating the guest.
-    private func migrateToVirtualWindow(appInfo: MultitaskAppInfo) {
-        guard let vc = LCWindowMenuFacade.sceneVC(dataUUID: appInfo.dataUUID), vc.isAppRunning else { return }
+    /// Native → virtual switch by restart (v13 live migration
+    /// black-screened on device): terminate guest, destroy this
+    /// scene, facade relaunches same guest/data as decorated window.
+    private func switchToVirtualWindow(appInfo: MultitaskAppInfo) {
+        guard !isMigrating, let vc = LCWindowMenuFacade.sceneVC(dataUUID: appInfo.dataUUID), vc.isAppRunning else { return }
         isMigrating = true
         if PiPManager.shared!.isPiP(withVC: vc) {
             PiPManager.shared!.stopPiP()
         }
-        LCWindowMenuFacade.stashForVirtualAdoption(vc, dataUUID: appInfo.dataUUID)
+        let oldPid = Int32(pid)
         let currentScene = sceneDelegate.window?.windowScene
-        guard LCWindowMenuFacade.openVirtualWindow(displayName: appInfo.displayName, bundleId: appInfo.bundleId, dataUUID: appInfo.dataUUID, excludingScene: currentScene) else {
-            // No host scene — put the guest back where it was.
-            _ = LCWindowMenuFacade.takeVirtualAdoption(dataUUID: appInfo.dataUUID)
-            isMigrating = false
-            return
-        }
+        vc.terminate()
         MultitaskWindowManager.appDict.removeValue(forKey: appInfo.dataUUID)
+        MultitaskDockManager.shared.removeRunningApp(appInfo.dataUUID)
+        LCWindowMenuFacade.switchGuestToVirtual(displayName: appInfo.displayName, bundleId: appInfo.bundleId, dataUUID: appInfo.dataUUID, pid: oldPid, keepAlive: keepAliveOn, excludingScene: currentScene)
         requestSceneDestruction(isManual: true)
     }
 
@@ -482,5 +443,53 @@ class MultitaskRelaunchManager: NSObject {
             return app
         }
         return sharedModel.hiddenApps.first(where: { $0.appInfo.relativeBundlePath == bundleId })
+    }
+}
+
+/// Custom v14: UIKit menu button stuck on the native guest window.
+/// Menu is anchored to the button inside the window — no separate
+/// floating layer, no icon-only collapse, full item labels.
+@available(iOS 16.1, *)
+struct NativeWindowMenuButton: UIViewRepresentable {
+    var pid: Int
+    var keepAliveOn: Bool
+    var onSwitchToVirtual: () -> Void
+    var onCopyPid: () -> Void
+    var onJIT: () -> Void
+    var onPiP: () -> Void
+    var onToggleKeepAlive: () -> Void
+    var onRestart: () -> Void
+
+    func makeUIView(context: Context) -> UIButton {
+        var config = UIButton.Configuration.filled()
+        config.title = "菜单"
+        config.image = UIImage(systemName: "ellipsis.circle")
+        config.imagePadding = 4
+        config.cornerStyle = .capsule
+        config.baseBackgroundColor = UIColor.black.withAlphaComponent(0.45)
+        config.baseForegroundColor = .white
+        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12)
+        let button = UIButton(configuration: config)
+        button.showsMenuAsPrimaryAction = true
+        button.menu = buildMenu()
+        return button
+    }
+
+    func updateUIView(_ button: UIButton, context: Context) {
+        button.menu = buildMenu()
+    }
+
+    private func buildMenu() -> UIMenu {
+        let switchItem = UIAction(title: "收回小窗（重启应用）", image: UIImage(systemName: "rectangle.on.rectangle")) { _ in onSwitchToVirtual() }
+        let copyItem = UIAction(title: "复制 PID (\(pid))", image: UIImage(systemName: "doc.on.doc")) { _ in onCopyPid() }
+        let jitItem = UIAction(title: "StikDebug JIT", image: UIImage(systemName: "bolt.fill")) { _ in onJIT() }
+        let pipItem = UIAction(title: "系统画中画 (PiP)", image: UIImage(systemName: "pip.enter")) { _ in onPiP() }
+        let keepAliveItem = UIAction(title: "后台保活运行", image: UIImage(systemName: "heart.fill"), state: keepAliveOn ? .on : .off) { _ in onToggleKeepAlive() }
+        let restartItem = UIAction(title: "重启进程", image: UIImage(systemName: "arrow.clockwise"), attributes: .destructive) { _ in onRestart() }
+        return UIMenu(children: [
+            switchItem,
+            UIMenu(options: .displayInline, children: [copyItem, jitItem, pipItem, keepAliveItem]),
+            restartItem
+        ])
     }
 }

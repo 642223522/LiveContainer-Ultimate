@@ -39,20 +39,7 @@
     _bundleId = bundleId;
     _scaleRatio = 1.0;
     _isMaximized = [NSUserDefaults.lcUserDefaults boolForKey:@"LCLaunchMultitaskMaximized"];
-    // Custom v13: live migration back from a native window — adopt the
-    // existing AppSceneVC (same LiveProcess request, guest not restarted)
-    // instead of spawning a new guest process.
-    AppSceneViewController *adoptedVC = [LCWindowMenuFacade takeVirtualAdoptionWithDataUUID:dataUUID];
-    if (adoptedVC) {
-        _appSceneVC = adoptedVC;
-        _appSceneVC.delegate = self;
-        _appSceneVC.scaleRatio = 1.0;
-        _appSceneVC.contentView.autoresizingMask = UIViewAutoresizingNone;
-        _appSceneVC.contentView.transform = CGAffineTransformIdentity;
-        self.pid = adoptedVC.pid;
-    } else {
-        _appSceneVC = [[AppSceneViewController alloc] initWithBundleId:bundleId dataUUID:dataUUID delegate:self];
-    }
+    _appSceneVC = [[AppSceneViewController alloc] initWithBundleId:bundleId dataUUID:dataUUID delegate:self];
     self.title = windowName;
     [self setupDecoratedView];
     
@@ -128,16 +115,6 @@
         self.view.frame = savedFrame;
         [self updateOriginalFrame];
     }
-    if (adoptedVC) {
-        // Delegate may have been nilled by the window move; re-wire and
-        // re-register scene-settings diffs on the host window scene.
-        _appSceneVC.delegate = self;
-        [_appSceneVC prepareForWindowMigrationToNative:NO];
-        [LCRunningGuestRegistry.shared registerGuestWithDataUUID:dataUUID pid:adoptedVC.pid];
-        self.statusDotView.backgroundColor = UIColor.systemGreenColor;
-        [self updateOriginalFrame];
-    }
-
     return self;
 }
 
@@ -335,10 +312,11 @@
     jit.attributes = running ? 0 : UIMenuElementAttributesDisabled;
     [items addObject:jit];
 
-    // Custom v13: live-migrate this guest into a native system window
-    // (independent scene / split-screen card) without restarting it.
-    UIAction *toNative = [UIAction actionWithTitle:@"在独立系统窗口打开（原生分屏）" image:[UIImage systemImageNamed:@"rectangle.split.2x1"] identifier:nil handler:^(UIAction *action) {
-        [weakSelf migrateToNativeWindow];
+    // Custom v14: switch this guest into a native system window.
+    // Restart-based (v13 live migration black-screened on device);
+    // label says so honestly.
+    UIAction *toNative = [UIAction actionWithTitle:@"切换到原生分屏（重启应用）" image:[UIImage systemImageNamed:@"rectangle.split.2x1"] identifier:nil handler:^(UIAction *action) {
+        [weakSelf switchToNativeWindow];
     }];
     toNative.attributes = (running && UIApplication.sharedApplication.supportsMultipleScenes) ? 0 : UIMenuElementAttributesDisabled;
     [items addObject:toNative];
@@ -492,38 +470,26 @@
     [self applyScale:slider.value];
 }
 
-// Custom v13: virtual → native live migration. The same AppSceneVC
-// (and its LiveProcess extension request / guest process) is handed to
-// the native WindowGroup scene, which adopts it instead of spawning a
-// new guest. This decorated window is torn down WITHOUT terminating
-// the guest; dock entry switches to the native (view=nil) form.
-- (void)migrateToNativeWindow {
+// Custom v14: virtual → native switch by restart. Close as manual
+// termination (auto-restart does not fire), facade waits for the old
+// pid to die then fresh-launches the same guest/data natively.
+// Per-window keep-alive is preserved across the switch.
+- (void)switchToNativeWindow {
     if (self.isMigratingToNative || !self.appSceneVC.isAppRunning) return;
     if (!UIApplication.sharedApplication.supportsMultipleScenes) return;
     self.isMigratingToNative = YES;
-    AppSceneViewController *vc = self.appSceneVC;
     NSString *dataUUID = self.dataUUID;
     NSString *bundleId = self.bundleId;
     NSString *displayName = self.title;
-    // Stop PiP first if it is showing this guest.
-    if ([PiPManager.shared isPiPWithVC:vc]) {
+    int32_t pid = self.appSceneVC.pid;
+    BOOL keepAliveOn = [LCWindowMenuFacade isWindowKeepAlive:dataUUID];
+    if ([PiPManager.shared isPiPWithVC:self.appSceneVC]) {
         [PiPManager.shared stopPiP];
     }
-    [LCWindowMenuFacade stashForNativeAdoption:vc dataUUID:dataUUID];
-    // Detach guest VC from this decorated window (guest keeps running;
-    // the adoption registry retains the VC).
-    [vc willMoveToParentViewController:nil];
-    [vc.view removeFromSuperview];
-    [vc removeFromParentViewController];
-    vc.delegate = nil;
-    // Open the native scene; MultitaskAppWindow adopts the stashed VC.
-    [LCWindowMenuFacade openNativeWindowWithDisplayName:displayName bundleId:bundleId dataUUID:dataUUID];
-    // Tear down the decorated shell only.
-    MultitaskDockManager *dock = [MultitaskDockManager shared];
-    [dock removeRunningApp:dataUUID];
-    [dock addRunningApp:displayName appUUID:dataUUID view:nil];
-    [self.view removeFromSuperview];
-    [self removeFromParentViewController];
+    [self closeWindow];
+    // Facade re-applies keep-alive after old pid death (exit handler
+    // clears it), then relaunches natively.
+    [LCWindowMenuFacade switchGuestToNativeWithDisplayName:displayName bundleId:bundleId dataUUID:dataUUID pid:pid keepAlive:keepAliveOn];
 }
 
 // Custom: title-bar PiP toggle.
@@ -620,6 +586,18 @@
 }
 
 - (void)appSceneVCAppDidExit:(AppSceneViewController*)vc {
+    // Custom v14: window-mode switch — facade owns dock/registry/
+    // keep-alive hand-off to the relaunched native guest; only tear
+    // down this decorated shell (avoid racing the facade's dock add).
+    if (self.isMigratingToNative) {
+        self.view.layer.masksToBounds = NO;
+        [UIView transitionWithView:self.view duration:0.4 options:UIViewAnimationOptionTransitionCurlUp animations:^{
+            self.view.hidden = YES;
+        } completion:^(BOOL b){
+            [self.view removeFromSuperview];
+        }];
+        return;
+    }
     // Custom v10 false-exit guard: guest process still alive and nobody
     // asked to close it — keep the window, do not auto-restart.
     if(!_isAppTerminationRequested && vc.isAppRunning) {

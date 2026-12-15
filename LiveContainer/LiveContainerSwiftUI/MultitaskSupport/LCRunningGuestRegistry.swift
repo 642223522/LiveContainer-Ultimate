@@ -126,15 +126,20 @@ import UIKit
         return NSCoder.cgRect(for: str)
     }
 
-    // MARK: Custom v13 live window-mode migration (virtual ⇄ native)
+    // MARK: Custom v14 window-mode switching (virtual ⇄ native)
     //
-    // The guest's AppSceneViewController owns the LiveProcess extension
-    // request; moving that VC between the decorated virtual window and
-    // the native WindowGroup scene migrates the guest WITHOUT restarting
-    // its process. These registries hand the VC across the two hosts.
+    // v13 tried LIVE migration (reparenting the same AppSceneVC /
+    // _UISceneHostingController across UIWindowScenes). Device verdict
+    // 2026-12-15: virtual→native flashed then black-screened, return
+    // did nothing, ended white. The hosting controller's scene
+    // presenter is bound to the host scene it was created in
+    // (settings-diff registration, foreground/status-bar settings);
+    // re-hosting it is not reliable on this base. v14 therefore
+    // switches by RESTART: caller terminates the guest cleanly as a
+    // manual close (no auto-restart), we wait for the old pid to die,
+    // then relaunch the same guest/data in the target mode through
+    // the proven fresh-launch paths. Menu labels say （重启应用）.
 
-    private static var pendingNativeAdoption: [String: UIViewController] = [:]
-    private static var pendingVirtualAdoption: [String: UIViewController] = [:]
     private static var liveSceneVCs: [String: WeakSceneVC] = [:]
 
     private final class WeakSceneVC {
@@ -151,46 +156,70 @@ import UIKit
         liveSceneVCs[dataUUID]?.vc as? AppSceneViewController
     }
 
-    @objc static func stashForNativeAdoption(_ vc: UIViewController, dataUUID: String) {
-        pendingNativeAdoption[dataUUID] = vc
+    /// Per-launch window-mode override consumed by AppSceneVC init, so
+    /// a guest switched into native/virtual mode gets correct
+    /// status-bar/scene settings even when the global LCMultitaskMode
+    /// default is the other mode.
+    private static let modeOverridePrefix = "LCWindowModeOverride."
+
+    private static func setModeOverride(native: Bool, dataUUID: String) {
+        LCUtils.appGroupUserDefault.set(native, forKey: modeOverridePrefix + dataUUID)
     }
 
-    @available(iOS 16.0, *)
-    static func takeNativeAdoption(dataUUID: String) -> AppSceneViewController? {
-        pendingNativeAdoption.removeValue(forKey: dataUUID) as? AppSceneViewController
-    }
-
-    @objc static func stashForVirtualAdoption(_ vc: UIViewController, dataUUID: String) {
-        pendingVirtualAdoption[dataUUID] = vc
-    }
-
-    @objc static func takeVirtualAdoption(dataUUID: String) -> UIViewController? {
-        pendingVirtualAdoption.removeValue(forKey: dataUUID)
-    }
-
-    /// Open the native system window for a guest whose VC was stashed
-    /// for adoption (virtual → native).
-    @objc static func openNativeWindow(displayName: String, bundleId: String, dataUUID: String) {
-        if #available(iOS 16.1, *) {
-            MultitaskWindowManager.openAppWindow(displayName: displayName, dataUUID: dataUUID, bundleId: bundleId, pidCallback: nil)
+    /// Virtual → native (restart): wait for old pid death, then open
+    /// the native system window as a fresh guest launch.
+    @objc static func switchGuestToNative(displayName: String, bundleId: String, dataUUID: String, pid: Int32, keepAlive: Bool) {
+        Task {
+            await waitForDeath(pid: pid)
+            await MainActor.run {
+                LCRunningGuestRegistry.shared.unregisterGuest(dataUUID: dataUUID)
+                if keepAlive { setWindowKeepAlive(true, windowId: dataUUID) }
+                setModeOverride(native: true, dataUUID: dataUUID)
+                if #available(iOS 16.1, *) {
+                    MultitaskWindowManager.openAppWindow(displayName: displayName, dataUUID: dataUUID, bundleId: bundleId, pidCallback: nil)
+                    MultitaskDockManager.shared.addRunningApp(displayName, appUUID: dataUUID, view: nil)
+                }
+            }
         }
     }
 
-    /// Native → virtual: create the decorated window, which adopts the
-    /// stashed VC in its initializer. Returns false if no host window.
-    /// `excludingScene` is the guest's native scene being left.
-    @discardableResult
-    static func openVirtualWindow(displayName: String, bundleId: String, dataUUID: String, excludingScene: UIWindowScene?) -> Bool {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            .filter { $0 != excludingScene && $0.session.role == .windowApplication }
-        let hostScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
-        guard let rootVC = hostScene?.keyWindow?.rootViewController else { return false }
-        guard #available(iOS 16.0, *) else { return false }
-        guard let decorated = DecoratedAppSceneViewController(windowName: displayName, bundleId: bundleId, dataUUID: dataUUID, rootVC: rootVC) else { return false }
-        // Delegate can be nilled by the window move; re-wire explicitly.
-        decorated.appSceneVC.delegate = decorated
-        decorated.view.autoresizingMask = [.flexibleTopMargin, .flexibleLeftMargin, .flexibleRightMargin, .flexibleBottomMargin]
-        decorated.view.center = rootVC.view.center
-        return true
+    /// Native → virtual (restart): wait for old pid death, then create
+    /// a fresh decorated window on a host scene (excluding the native
+    /// scene being destroyed).
+    static func switchGuestToVirtual(displayName: String, bundleId: String, dataUUID: String, pid: Int32, keepAlive: Bool, excludingScene: UIWindowScene?) {
+        Task {
+            await waitForDeath(pid: pid)
+            await MainActor.run {
+                LCRunningGuestRegistry.shared.unregisterGuest(dataUUID: dataUUID)
+                if keepAlive { setWindowKeepAlive(true, windowId: dataUUID) }
+                setModeOverride(native: false, dataUUID: dataUUID)
+                let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                    .filter { $0 != excludingScene && $0.session.role == .windowApplication }
+                let hostScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+                guard let rootVC = hostScene?.keyWindow?.rootViewController,
+                      #available(iOS 16.0, *),
+                      let decorated = DecoratedAppSceneViewController(windowName: displayName, bundleId: bundleId, dataUUID: dataUUID, rootVC: rootVC) else {
+                    // No host scene to land in: fall back to native so
+                    // the guest is not lost.
+                    setModeOverride(native: true, dataUUID: dataUUID)
+                    if #available(iOS 16.1, *) {
+                        MultitaskWindowManager.openAppWindow(displayName: displayName, dataUUID: dataUUID, bundleId: bundleId, pidCallback: nil)
+                        MultitaskDockManager.shared.addRunningApp(displayName, appUUID: dataUUID, view: nil)
+                    }
+                    return
+                }
+                decorated.view.autoresizingMask = [.flexibleTopMargin, .flexibleLeftMargin, .flexibleRightMargin, .flexibleBottomMargin]
+                decorated.view.center = rootVC.view.center
+            }
+        }
+    }
+
+    private static func waitForDeath(pid: Int32) async {
+        guard pid > 0 else { return }
+        // terminate() sends SIGTERM then SIGKILL after 3s; allow margin.
+        for _ in 0..<70 {
+            if getpgid(pid) <= 0 { return }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
     }
 }

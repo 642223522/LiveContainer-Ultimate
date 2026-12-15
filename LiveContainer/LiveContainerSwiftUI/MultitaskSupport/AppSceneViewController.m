@@ -40,6 +40,14 @@
     self.scaleRatio = 1.0;
     self.isAppTerminationCleanUpCalled = false;
     self.isNativeWindow = [NSUserDefaults.lcSharedDefaults integerForKey:@"LCMultitaskMode" ] == 1;
+    // Custom v14: per-launch mode override set by window-mode switch
+    // (restart-based), consumed once so global default stays untouched.
+    NSString *modeOverrideKey = [@"LCWindowModeOverride." stringByAppendingString:dataUUID ?: @""];
+    id modeOverride = [NSUserDefaults.lcSharedDefaults objectForKey:modeOverrideKey];
+    if (modeOverride) {
+        self.isNativeWindow = [modeOverride boolValue];
+        [NSUserDefaults.lcSharedDefaults removeObjectForKey:modeOverrideKey];
+    }
     
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -446,22 +454,6 @@
 
 - (BOOL)usesHostingControllerAPI {
     return _hostingController != nil;
-}
-
-// Custom v13: called after this VC has been reparented into the other
-// window mode. The guest process / extension request is untouched.
-- (void)prepareForWindowMigrationToNative:(BOOL)native {
-    self.isNativeWindow = native;
-    if (self.sceneID && self.view.window.windowScene) {
-        [self.view.window.windowScene _registerSettingsDiffActionArray:@[self] forKey:self.sceneID];
-    }
-    __weak typeof(self) weakSelf = self;
-    [self updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
-        settings.statusBarDisabled = !native;
-        settings.foreground = YES;
-        (void)weakSelf;
-    }];
-    [self.view setNeedsLayout];
 }
 
 @end
