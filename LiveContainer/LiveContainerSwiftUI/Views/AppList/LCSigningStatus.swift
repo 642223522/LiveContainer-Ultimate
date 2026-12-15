@@ -179,7 +179,7 @@ struct LCSigningStatusCard: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .modifier(LCSigningCardDetents())
     }
 
     private func row(_ title: String, _ value: String) -> some View {
@@ -189,6 +189,16 @@ struct LCSigningStatusCard: View {
             Spacer()
             Text(value)
                 .multilineTextAlignment(.trailing)
+        }
+    }
+}
+
+private struct LCSigningCardDetents: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 16.0, *) {
+            content.presentationDetents([.medium, .large])
+        } else {
+            content
         }
     }
 }
