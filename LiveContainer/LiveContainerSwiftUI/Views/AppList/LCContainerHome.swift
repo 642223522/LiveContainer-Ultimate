@@ -17,9 +17,13 @@ final class LCCategoryManager: ObservableObject {
 
     static let presetCategories = ["社交", "游戏", "工具", "影音", "常用"]
 
-    @Published var customCategories: [String] {
+    /// Custom v11: ALL categories (presets included) are deletable and
+    /// renameable. The full ordered list persists under LCCategories;
+    /// first run seeds presets + any v10 custom categories, assignments
+    /// carry over untouched.
+    @Published var categories: [String] {
         didSet {
-            LCUtils.appGroupUserDefault.set(customCategories, forKey: "LCCustomCategories")
+            LCUtils.appGroupUserDefault.set(categories, forKey: "LCCategories")
         }
     }
     /// uniqueId (bundleId:relativeBundlePath) -> category name
@@ -30,13 +34,16 @@ final class LCCategoryManager: ObservableObject {
     }
 
     private init() {
-        customCategories = LCUtils.appGroupUserDefault.array(forKey: "LCCustomCategories") as? [String] ?? []
+        if let stored = LCUtils.appGroupUserDefault.array(forKey: "LCCategories") as? [String] {
+            categories = stored
+        } else {
+            let legacyCustom = LCUtils.appGroupUserDefault.array(forKey: "LCCustomCategories") as? [String] ?? []
+            categories = Self.presetCategories + legacyCustom.filter { !Self.presetCategories.contains($0) }
+        }
         assignments = LCUtils.appGroupUserDefault.dictionary(forKey: "LCAppCategories") as? [String: String] ?? [:]
     }
 
-    var allCategories: [String] {
-        Self.presetCategories + customCategories.filter { !Self.presetCategories.contains($0) }
-    }
+    var allCategories: [String] { categories }
 
     static func uniqueId(for app: LCAppModel) -> String? {
         guard let bundleId = app.appInfo.bundleIdentifier(),
@@ -60,15 +67,25 @@ final class LCCategoryManager: ObservableObject {
         }
     }
 
-    func addCustomCategory(_ name: String) {
+    func addCategory(_ name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !allCategories.contains(trimmed) else { return }
-        customCategories.append(trimmed)
+        guard !trimmed.isEmpty, !categories.contains(trimmed) else { return }
+        categories.append(trimmed)
     }
 
-    func removeCustomCategory(_ name: String) {
-        customCategories.removeAll { $0 == name }
+    /// Deleting a category never deletes apps; they fall back to
+    /// uncategorized （全部）.
+    func removeCategory(_ name: String) {
+        categories.removeAll { $0 == name }
         assignments = assignments.filter { $0.value != name }
+    }
+
+    func renameCategory(_ oldName: String, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != oldName, !categories.contains(trimmed),
+              let index = categories.firstIndex(of: oldName) else { return }
+        categories[index] = trimmed
+        assignments = assignments.mapValues { $0 == oldName ? trimmed : $0 }
     }
 }
 
@@ -124,23 +141,43 @@ struct LCAppGridCell: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            if let icon = model.appInfo.iconIsDarkIcon(darkModeIcon) {
-                Image(uiImage: icon)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 62, height: 62)
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
-            } else {
-                RoundedRectangle(cornerRadius: 14)
-                    .fill(Color(uiColor: UIColor.secondarySystemBackground))
-                    .frame(width: 62, height: 62)
-                    .overlay(
-                        Image(systemName: "app")
-                            .foregroundStyle(.secondary)
-                    )
+            // Custom v11: running indicator (green dot + glow border,
+            // Gnoix-style); model.isAppRunning is @Published, updates live.
+            ZStack(alignment: .topTrailing) {
+                if let icon = model.appInfo.iconIsDarkIcon(darkModeIcon) {
+                    Image(uiImage: icon)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 62, height: 62)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                } else {
+                    RoundedRectangle(cornerRadius: 14)
+                        .fill(Color(uiColor: UIColor.secondarySystemBackground))
+                        .frame(width: 62, height: 62)
+                        .overlay(
+                            Image(systemName: "app")
+                                .foregroundStyle(.secondary)
+                        )
+                }
+                if model.isAppRunning {
+                    RoundedRectangle(cornerRadius: 14)
+                        .stroke(Color.green, lineWidth: 2)
+                        .frame(width: 62, height: 62)
+                        .shadow(color: Color.green.opacity(0.7), radius: 5)
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 11, height: 11)
+                        .overlay(Circle().stroke(Color(uiColor: UIColor.systemBackground), lineWidth: 2))
+                        .offset(x: 4, y: -4)
+                }
             }
-            Text(model.displayName)
-                .font(.system(size: 12))
+            HStack(spacing: 3) {
+                if model.isAppRunning {
+                    Circle().fill(Color.green).frame(width: 6, height: 6)
+                }
+                Text(model.displayName)
+                    .font(.system(size: 12))
+            }
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
                 .frame(height: 30, alignment: .top)
@@ -158,21 +195,44 @@ struct LCAppListCard: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            if let icon = model.appInfo.iconIsDarkIcon(darkModeIcon) {
-                Image(uiImage: icon)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 54, height: 54)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-            } else {
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color(uiColor: UIColor.secondarySystemBackground))
-                    .frame(width: 54, height: 54)
+            ZStack(alignment: .topTrailing) {
+                if let icon = model.appInfo.iconIsDarkIcon(darkModeIcon) {
+                    Image(uiImage: icon)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 54, height: 54)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                } else {
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(Color(uiColor: UIColor.secondarySystemBackground))
+                        .frame(width: 54, height: 54)
+                }
+                if model.isAppRunning {
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color.green, lineWidth: 2)
+                        .frame(width: 54, height: 54)
+                        .shadow(color: Color.green.opacity(0.7), radius: 5)
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 11, height: 11)
+                        .overlay(Circle().stroke(Color(uiColor: UIColor.systemBackground), lineWidth: 2))
+                        .offset(x: 4, y: -4)
+                }
             }
             VStack(alignment: .leading, spacing: 3) {
-                Text(model.displayName)
-                    .font(.system(size: 16, weight: .semibold))
-                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    if model.isAppRunning {
+                        Circle().fill(Color.green).frame(width: 7, height: 7)
+                    }
+                    Text(model.displayName)
+                        .font(.system(size: 16, weight: .semibold))
+                        .lineLimit(1)
+                    if model.isAppRunning {
+                        Text("运行中".loc)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.green)
+                    }
+                }
                 Text("\(model.version) · \(model.bundleIdentifier)")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
@@ -233,6 +293,8 @@ struct LCCategoryManageView: View {
     @EnvironmentObject private var sharedModel: SharedModel
     @Environment(\.dismiss) private var dismiss
     @State private var newCategoryName = ""
+    @State private var renameTarget: String? = nil
+    @State private var renameText = ""
 
     var body: some View {
         NavigationView {
@@ -242,24 +304,25 @@ struct LCCategoryManageView: View {
                         HStack {
                             Text(category)
                             Spacer()
-                            if manager.customCategories.contains(category) {
-                                Button(role: .destructive) {
-                                    manager.removeCustomCategory(category)
-                                } label: {
-                                    Image(systemName: "trash")
-                                }
-                                .buttonStyle(.plain)
-                            } else {
-                                Text("预置".loc)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                            Button {
+                                renameTarget = category
+                                renameText = category
+                            } label: {
+                                Image(systemName: "pencil")
                             }
+                            .buttonStyle(.plain)
+                            Button(role: .destructive) {
+                                manager.removeCategory(category)
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                     HStack {
                         TextField("新分类名称".loc, text: $newCategoryName)
                         Button("添加".loc) {
-                            manager.addCustomCategory(newCategoryName)
+                            manager.addCategory(newCategoryName)
                             newCategoryName = ""
                         }
                         .disabled(newCategoryName.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -297,6 +360,19 @@ struct LCCategoryManageView: View {
                     }
                 } header: {
                     Text("应用归类".loc)
+                }
+            }
+            .alert("重命名分类".loc, isPresented: Binding(
+                get: { renameTarget != nil },
+                set: { if !$0 { renameTarget = nil } }
+            )) {
+                TextField("新分类名称".loc, text: $renameText)
+                Button("lc.common.cancel".loc, role: .cancel) { renameTarget = nil }
+                Button("保存".loc) {
+                    if let target = renameTarget {
+                        manager.renameCategory(target, to: renameText)
+                    }
+                    renameTarget = nil
                 }
             }
             .navigationTitle("分类管理".loc)

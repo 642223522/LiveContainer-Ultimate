@@ -950,7 +950,6 @@ struct LCBackgroundDisplaySettingsView: View {
     @ObservedObject private var keepAlive = LCBackgroundKeepAliveManager.shared
     @AppStorage("LCBackgroundAutoRestartEnabled", store: LCUtils.appGroupUserDefault) var backgroundAutoRestart = true
     @AppStorage("LCCrashAutoReconnectEnabled", store: LCUtils.appGroupUserDefault) var crashAutoReconnect = true
-    @AppStorage("LCAutoEndPiPOnForeground", store: LCUtils.appGroupUserDefault) var autoEndPiPOnForeground = true
 
     private var statusText: String {
         if !keepAlive.isEnabled {
@@ -1012,10 +1011,6 @@ struct LCBackgroundDisplaySettingsView: View {
                 }
                 .tint(.green)
 
-                Toggle(isOn: $autoEndPiPOnForeground) {
-                    Label("返回前台自动结束画中画".loc, systemImage: "pip.exit")
-                }
-                .tint(.green)
             } header: {
                 Text("后台与显示".loc)
             } footer: {

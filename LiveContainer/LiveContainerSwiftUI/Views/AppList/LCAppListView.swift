@@ -483,7 +483,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     
     var filteredApps: [LCAppModel] {
         var apps = sortedApps
-        if let selectedCategory {
+        if let selectedCategory, categoryManager.allCategories.contains(selectedCategory) {
             apps = apps.filter { categoryManager.category(for: $0) == selectedCategory }
         }
         if searchContext.debouncedQuery.isEmpty {
@@ -530,7 +530,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                     }
                 } else {
                     // Custom v10: Gnoix-style container home.
-                    ZStack(alignment: .trailing) {
+                    ZStack {
                         VStack(spacing: 10) {
                             containerHeader
                             categoryChipsRow
@@ -560,8 +560,6 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                             }
                             .coordinateSpace(name: "scroll")
                         }
-                        rightRail
-                            .padding(.trailing, 10)
                     }
                     .onAppear {
                         onAppear()
@@ -588,23 +586,44 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             
             .navigationTitle("容器".loc)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    if sharedModel.multiLCStatus != 2 {
-                        if !installprogressVisible {
-                            Menu {
-                                
-                                Button("lc.appList.installFromIpa".loc, systemImage: "doc.badge.plus", action: {
-                                    choosingIPA = true
-                                })
-                                Button("lc.appList.installFromUrl".loc, systemImage: "link.badge.plus", action: {
-                                    Task{ await startInstallFromUrl() }
-                                })
+                // Custom v11: store / view-mode / add live at the original
+                // top-right toolbar position (v10 floating rail blocked
+                // list-card launch buttons; device feedback 2026-12-15).
+                ToolbarItem(placement: .topBarTrailing) {
+                    if !shouldRenderBuiltInAnimeTheme {
+                        HStack(spacing: 16) {
+                            Button {
+                                storePresent = true
                             } label: {
-                                Label("add", systemImage: "plus")
+                                Image(systemName: "storefront")
                             }
-                            
-                        } else {
-                            ProgressView().progressViewStyle(.circular).padding(.horizontal, 8)
+                            .accessibilityLabel("商店".loc)
+                            Button {
+                                containerViewMode = containerViewMode == "grid" ? "list" : "grid"
+                            } label: {
+                                Image(systemName: containerViewMode == "grid" ? "list.bullet" : "square.grid.2x2")
+                            }
+                            .accessibilityLabel("列表/网格切换".loc)
+                            if sharedModel.multiLCStatus != 2 {
+                                if installprogressVisible {
+                                    ProgressView().progressViewStyle(.circular)
+                                } else {
+                                    Menu {
+                                        Button("lc.appList.installFromIpa".loc, systemImage: "doc.badge.plus") {
+                                            choosingIPA = true
+                                        }
+                                        Button("lc.appList.installFromUrl".loc, systemImage: "link.badge.plus") {
+                                            Task { await startInstallFromUrl() }
+                                        }
+                                        Button("lc.appList.openLink".loc, systemImage: "link") {
+                                            Task { await onOpenWebViewTapped() }
+                                        }
+                                    } label: {
+                                        Label("add", systemImage: "plus")
+                                    }
+                                    .accessibilityLabel("添加".loc)
+                                }
+                            }
                         }
                     }
                 }
@@ -1851,59 +1870,6 @@ extension LCAppListView {
         }
     }
 
-    var rightRail: some View {
-        VStack(spacing: 14) {
-            Button {
-                storePresent = true
-            } label: {
-                Image(systemName: "storefront")
-                    .font(.system(size: 19))
-                    .frame(width: 46, height: 46)
-                    .background(Circle().fill(Color(uiColor: UIColor.secondarySystemBackground)))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("商店".loc)
-
-            VStack(spacing: 6) {
-                Button {
-                    containerViewMode = containerViewMode == "grid" ? "list" : "grid"
-                } label: {
-                    Image(systemName: containerViewMode == "grid" ? "list.bullet" : "square.grid.2x2")
-                        .font(.system(size: 17))
-                        .frame(width: 42, height: 42)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("列表/网格切换".loc)
-
-                if sharedModel.multiLCStatus != 2 {
-                    Menu {
-                        Button("lc.appList.installFromIpa".loc, systemImage: "doc.badge.plus") {
-                            choosingIPA = true
-                        }
-                        Button("lc.appList.installFromUrl".loc, systemImage: "link.badge.plus") {
-                            Task { await startInstallFromUrl() }
-                        }
-                        Button("lc.appList.openLink".loc, systemImage: "link") {
-                            Task { await onOpenWebViewTapped() }
-                        }
-                    } label: {
-                        Image(systemName: "plus.square")
-                            .font(.system(size: 17))
-                            .frame(width: 42, height: 42)
-                    }
-                    .accessibilityLabel("添加".loc)
-                }
-            }
-            .padding(.vertical, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 24)
-                    .fill(Color(uiColor: UIColor.secondarySystemBackground))
-            )
-        }
-        .foregroundColor(Color(uiColor: UIColor.label))
-        .shadow(color: Color.black.opacity(0.12), radius: 8, y: 2)
-    }
-
     @ViewBuilder
     var appsContent: some View {
         if containerViewMode == "list" {
@@ -2008,16 +1974,19 @@ extension LCAppListView {
 
     @ViewBuilder
     func appContextMenu(_ app: LCAppModel) -> some View {
+        // Custom v11: label the two launch entries by mode (both read
+        // 「启动」 before); add 游戏设置 next to 应用设置， scoped to app.
         Button {
             launchGuest(app)
         } label: {
-            Label("启动".loc, systemImage: "play.fill")
+            Label(app.shouldLaunchInMultitaskMode ? "多任务启动".loc : "经典启动".loc,
+                  systemImage: app.shouldLaunchInMultitaskMode ? "macwindow.badge.plus" : "play.fill")
         }
         if #available(iOS 16.0, *) {
             Button {
                 launchGuest(app, multitask: !app.shouldLaunchInMultitaskMode)
             } label: {
-                Label(app.shouldLaunchInMultitaskMode ? "lc.appBanner.run".loc : "lc.appBanner.multitask".loc,
+                Label(app.shouldLaunchInMultitaskMode ? "经典启动".loc : "多任务启动".loc,
                       systemImage: app.shouldLaunchInMultitaskMode ? "play.fill" : "macwindow.badge.plus")
             }
         }
@@ -2028,6 +1997,16 @@ extension LCAppListView {
             openNavigationView(view: AnyView(LCAppSettingsView(model: app)))
         } label: {
             Label("应用设置".loc, systemImage: "gearshape")
+        }
+        Button {
+            if let id = LCCategoryManager.uniqueId(for: app) {
+                UserDefaults.standard.set(id, forKey: "LCGameSettingsAppId")
+                UserDefaults.standard.set("", forKey: "LCGameSettingsContainer")
+                UserDefaults.standard.set("", forKey: "LCGameSettingsTid")
+            }
+            openNavigationView(view: AnyView(LCGameSettingsView()))
+        } label: {
+            Label("游戏设置".loc, systemImage: "gamecontroller")
         }
         if !app.uiIsShared, let folderName = app.uiSelectedContainer?.folderName,
            let url = URL(string: "shareddocuments://\(LCPath.dataPath.path)/\(folderName)") {
