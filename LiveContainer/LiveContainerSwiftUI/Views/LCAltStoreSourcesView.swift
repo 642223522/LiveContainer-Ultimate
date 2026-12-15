@@ -1340,46 +1340,6 @@ private struct LCSourceAppBanner: View {
         dynamicColors ? primaryColor.opacity(0.5) : Color("AppBannerBG")
     }
     
-
-    private var hasMetaRows: Bool {
-        (app.developerName?.isEmpty == false) || app.githubRepo != nil
-            || (app.starCount ?? 0) > 0 || (app.latestTag?.isEmpty == false)
-            || app.publishedDate != nil || app.latestVersion?.releaseDate != nil
-    }
-
-    private func metaRow(_ label: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 4) {
-            Text("· \(label):")
-                .foregroundStyle(.secondary)
-            Text(value)
-                .textSelection(.enabled)
-        }
-        .font(.subheadline)
-    }
-
-    private var infoDivider: some View {
-        Divider()
-    }
-
-    private func infoRow(_ label: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(label)
-                .foregroundStyle(.secondary)
-            Spacer()
-            Text(value)
-                .multilineTextAlignment(.trailing)
-                .textSelection(.enabled)
-        }
-        .font(.subheadline)
-        .padding(.vertical, 8)
-    }
-
-    private static func detailDateText(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        return formatter.string(from: date)
-    }
-
     private var metadataText: String {
         guard let latest = app.latestVersion else {
             return app.bundleIdentifier
@@ -1659,6 +1619,46 @@ private struct LCSourceAppDetailView: View {
                 }
             }
         }
+    }
+
+
+    private var hasMetaRows: Bool {
+        (app.developerName?.isEmpty == false) || app.githubRepo != nil
+            || (app.starCount ?? 0) > 0 || (app.latestTag?.isEmpty == false)
+            || app.publishedDate != nil || app.latestVersion?.releaseDate != nil
+    }
+
+    private func metaRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Text("· \(label):")
+                .foregroundStyle(.secondary)
+            Text(value)
+                .textSelection(.enabled)
+        }
+        .font(.subheadline)
+    }
+
+    private var infoDivider: some View {
+        Divider()
+    }
+
+    private func infoRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(label)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
+        }
+        .font(.subheadline)
+        .padding(.vertical, 8)
+    }
+
+    private static func detailDateText(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter.string(from: date)
     }
 
     private var metadataText: String {
