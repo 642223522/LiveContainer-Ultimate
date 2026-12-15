@@ -20,6 +20,8 @@
 @property CGPoint normalizedOrigin;
 @property NSUUID* identifier;
 @property(nonatomic) BOOL isRehosting;
+@property(nonatomic) CGSize lastNativeGeometrySize;
+@property(nonatomic) BOOL nativeGeometryRefreshScheduled;
 @property(nonatomic, weak) UIWindowScene *registeredWindowScene;
 @end
 
@@ -312,6 +314,52 @@
     }
     self.shouldSkipDebounceOnce = YES;
     [self.view setNeedsLayout];
+    // Custom v16: adoption happens before the view is in its new
+    // window, so geometry pushed here is stale (virtual-window size,
+    // zero insets) — guest arrived incomplete with the top strip
+    // missing until a background cycle forced a settings diff.
+    // Gnoix pushes updateSceneFrame(withDebounce:false) right after
+    // attaching to the native scene and again on didBecomeActive.
+    // Refresh once layout settles, and again on viewDidMoveToWindow.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.view layoutIfNeeded];
+        [self refreshGeometryAfterRehost];
+    });
+}
+
+// Custom v16: force correct scene frame + insets for the host we
+// now live in, immediately — no background/foreground cycle needed.
+- (void)refreshGeometryAfterRehost {
+    UIWindow *window = self.view.window;
+    if (!window || CGRectIsEmpty(self.view.bounds) || !self.presenter) return;
+    if (self.isNativeWindow) {
+        CGSize size = self.view.bounds.size;
+        self.lastNativeGeometrySize = size;
+        if (self.contentView) {
+            self.contentView.frame = self.view.bounds;
+            self.contentView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        }
+        UIEdgeInsets insets = window.safeAreaInsets;
+        UIInterfaceOrientation orientation = window.windowScene.interfaceOrientation;
+        [self.presenter.scene updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
+            settings.foreground = YES;
+            settings.deactivationReasons = 0;
+            settings.statusBarDisabled = NO;
+            settings.interfaceOrientation = orientation;
+            settings.deviceOrientation = UIDevice.currentDevice.orientation;
+            settings.peripheryInsets = insets;
+            settings.safeAreaInsetsPortrait = insets;
+            if (UIInterfaceOrientationIsLandscape(orientation)) {
+                settings.frame = CGRectMake(0, 0, size.height, size.width);
+            } else {
+                settings.frame = CGRectMake(0, 0, size.width, size.height);
+            }
+        }];
+    } else if ([self.delegate respondsToSelector:@selector(appSceneVCWillActivateScene:)]) {
+        // Back in a virtual window: decorated shell recomputes the
+        // windowed frame/insets from its current bounds.
+        [self.delegate appSceneVCWillActivateScene:self];
+    }
 }
 
 - (void)terminate {
@@ -340,6 +388,16 @@
     /// For native window we let iPadOS handle it however it wants, which is usually live resize (autoresizingMask set in appSceneVCWillActivateScene)
     if(_contentView.autoresizingMask != (UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight)) {
         [self updateFrameWithSettingsBlock:nil];
+    } else if (self.isNativeWindow && self.view.window &&
+               !CGSizeEqualToSize(self.view.bounds.size, self.lastNativeGeometrySize) &&
+               !self.nativeGeometryRefreshScheduled) {
+        // Custom v16: native scene resized/settled after adoption —
+        // push the real frame+insets once layout lands.
+        self.nativeGeometryRefreshScheduled = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.nativeGeometryRefreshScheduled = NO;
+            [self refreshGeometryAfterRehost];
+        });
     }
 }
 - (void)updateFrameWithSettingsBlock:(void (^)(UIMutableApplicationSceneSettings *settings))block {
@@ -485,6 +543,13 @@
         // Custom v15: (re)register settings diffs on the scene we now
         // live in — essential after a live virtual⇄native rehost.
         [self registerSettingsDiffOnWindowScene:newWindow.windowScene];
+        // Custom v16: Gnoix refreshes scene frame in
+        // viewDidMoveToWindow; do the same so native arrival is
+        // complete on first frame (no missing top strip).
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.view layoutIfNeeded];
+            [self refreshGeometryAfterRehost];
+        });
     } else if (!self.isRehosting) {
         [self unregisterSettingsDiff];
         self.delegate = nil;

@@ -13,17 +13,19 @@
 @property(nonatomic) NSString* dataUUID;
 @property(nonatomic) int pid;
 @property(nonatomic) CGRect originalFrame;
-@property(nonatomic) UIBarButtonItem *maximizeButton;
+@property(nonatomic) UIButton *menuButton;
+@property(nonatomic) UIButton *pipButton;
+@property(nonatomic) UIButton *minimizeButton;
+@property(nonatomic) UIButton *maximizeButton;
+@property(nonatomic) UIButton *closeButton;
+@property(nonatomic) UIVisualEffectView *titleBlurView;
+@property(nonatomic) UIView *titleSeparatorView;
 @property(nonatomic) bool isAppTerminationRequested;
 // Custom v12: Gnoix-style title bar (icon + status dot + name + scale%).
 @property(nonatomic) NSString* bundleId;
 @property(nonatomic) UILabel* titleLabel;
 @property(nonatomic) UIView* statusDotView;
-// Custom v13: compact title bar — cap title-view width so the five
-// buttons can never be pushed off/clipped in a narrow window.
-@property(nonatomic) UIStackView* titleStackView;
 @property(nonatomic) UIImageView* titleIconView;
-@property(nonatomic) NSLayoutConstraint* titleWidthConstraint;
 @property(nonatomic) BOOL isMigratingToNative;
 @property(nonatomic, weak) UIViewController* rootVC;
 @property(nonatomic) BOOL titleBarWasNarrow;
@@ -60,65 +62,14 @@
     
     [MultitaskDockManager.shared addRunningApp:windowName appUUID:dataUUID view:self.view];
     
-    // Custom v12: window menu is built deferred (fresh PID/state on open)
-    // and exposed via a visible menu button, not only the title long-press.
-    __weak typeof(self) weakSelf = self;
-    [self.navigationItem setTitleMenuProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions){
-        return [weakSelf buildWindowMenu];
-    }];
-
-    // Custom: visible PiP button in the title bar (was only in title menu).
-    // PiP is manual only (v10: v9 auto-PiP removed).
-    UIImage *pipImage = [UIImage systemImageNamed:@"pip.enter"];
-    UIImageConfiguration *pipConfig = [UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightMedium];
-    pipImage = [pipImage imageWithConfiguration:pipConfig];
-    UIBarButtonItem *pipButton = [[UIBarButtonItem alloc] initWithImage:pipImage style:UIBarButtonItemStylePlain target:self action:@selector(togglePiP)];
-    pipButton.tintColor = [UIColor systemBlueColor];
-
-    UIImage *minimizeImage = [UIImage systemImageNamed:@"minus.circle"];
-    UIImageConfiguration *minimizeConfig = [UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightMedium];
-    minimizeImage = [minimizeImage imageWithConfiguration:minimizeConfig];
-    UIBarButtonItem *minimizeButton = [[UIBarButtonItem alloc] initWithImage:minimizeImage style:UIBarButtonItemStylePlain target:self action:@selector(minimizeWindow)];
-    minimizeButton.tintColor = [UIColor systemYellowColor];
-    
-    NSString *maximizeImageName = _isMaximized ? @"arrow.down.right.and.arrow.up.left.circle" : @"arrow.up.left.and.arrow.down.right.circle";
-    UIImage *maximizeImage = [UIImage systemImageNamed:maximizeImageName];
-    UIImageConfiguration *maximizeConfig = [UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightMedium];
-    maximizeImage = [maximizeImage imageWithConfiguration:maximizeConfig];
-    self.maximizeButton = [[UIBarButtonItem alloc] initWithImage:maximizeImage style:UIBarButtonItemStylePlain target:self action:@selector(maximizeWindow)];
-    self.maximizeButton.tintColor = [UIColor systemGreenColor];
-    
-    UIImage *closeImage = [UIImage systemImageNamed:@"xmark.circle"];
-    UIImageConfiguration *closeConfig = [UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightMedium];
-    closeImage = [closeImage imageWithConfiguration:closeConfig];
-    UIBarButtonItem *closeButton = [[UIBarButtonItem alloc] initWithImage:closeImage style:UIBarButtonItemStylePlain target:self action:@selector(closeWindow)];
-    closeButton.tintColor = [UIColor systemRedColor];
-    
-    // Custom v12: visible menu button (Gnoix title bar: menu/PiP/min/max/close).
-    UIImage *menuImage = [UIImage systemImageNamed:@"ellipsis.circle"];
-    menuImage = [menuImage imageWithConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightMedium]];
-    UIBarButtonItem *menuButton = [[UIBarButtonItem alloc] initWithImage:menuImage style:UIBarButtonItemStylePlain target:nil action:nil];
-    menuButton.menu = [self buildWindowMenu];
-    // Rebuild on each presentation so PID/toggle states are current.
-    menuButton.primaryAction = nil;
-    [menuButton setMenu:[self buildWindowMenu]];
-
-    NSArray *barButtonItems = @[closeButton, self.maximizeButton, minimizeButton, pipButton, menuButton];
-    if([NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"]) {
-        // resize handle overlaps the close button, so put the buttons on the left
-        self.navigationItem.leftBarButtonItems = barButtonItems;
-    } else {
-        self.navigationItem.rightBarButtonItems = barButtonItems;
-    }
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self adjustNavigationBarButtonSpacingWithNegativeSpacing:-16.0 rightMargin:-8.0];
-    });
-
-    // Custom v12: icon + green status dot + name (+ scale %) title view.
-    [self setupTitleView];
-    // Custom v12: double-tap title bar toggles maximize (Gnoix behaviour;
-    // guest area untouched to avoid conflicts with guest gestures).
+    // Custom v16: Gnoix-style integrated title bar. Gnoix's card
+    // (GnoixFloatingWindowCardView) is a plain UIView: 38pt title bar
+    // inside the card's top edge with blur, manual frame layout,
+    // 24pt round buttons at 3pt spacing right-aligned, name truncates.
+    // Ours used UINavigationBar + UIBarButtonItems — a floating upper
+    // layer with system spacing that clips/hides in narrow windows.
+    [self setupTitleBar];
+    [self updateTitleLabel];
     UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(maximizeWindow)];
     doubleTap.numberOfTapsRequired = 2;
     [self.navigationBar addGestureRecognizer:doubleTap];
@@ -137,7 +88,7 @@
 }
 
 - (void)setupDecoratedView {
-    CGFloat navBarHeight = 44;
+    CGFloat navBarHeight = 38;
     BOOL isLandscape = UIInterfaceOrientationIsLandscape(UIApp.statusBarOrientation);
     CGRect frame = CGRectMake(0, 0, isLandscape ? 480 : 320, (isLandscape ? 320 : 480) + navBarHeight);
     CGPoint rootViewCenter = self.view.superview.center;
@@ -153,21 +104,18 @@
         self.view.frame = frame;
     }
     
-    // Navigation bar
-    UINavigationBar *navigationBar = [[UINavigationBar alloc] initWithFrame:CGRectMake(0, 0, self.view.frame.size.width, navBarHeight)];
-    navigationBar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    UINavigationItem *navigationItem = [[UINavigationItem alloc] initWithTitle:self.title];
-    navigationBar.items = @[navigationItem];
-    
+    // Custom v16: integrated title bar (contents built in setupTitleBar).
+    UIView *titleBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.view.frame.size.width, navBarHeight)];
+    titleBar.clipsToBounds = YES;
     self.view.axis = UILayoutConstraintAxisVertical;
     self.view.backgroundColor = UIColor.systemBackgroundColor;
-    self.view.layer.cornerRadius = 10;
+    self.view.layer.cornerRadius = 16;
     self.view.layer.masksToBounds = YES;
-
-    self.navigationBar = navigationBar;
-    self.navigationItem = navigationBar.items.firstObject;
-    if (!self.navigationBar.superview) {
+    self.navigationBar = titleBar;
+    if([NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"]) {
         [self.view addArrangedSubview:self.navigationBar];
+    } else {
+        [self.view insertArrangedSubview:self.navigationBar atIndex:0];
     }
     
     CGRect contentFrame = CGRectMake(0, 0, self.view.frame.size.width, self.view.frame.size.height - navBarHeight);
@@ -199,8 +147,8 @@
     [self.resizeHandle addGestureRecognizer:resizeGesture];
     [self.view addSubview:self.resizeHandle];
     
-    self.view.layer.borderWidth = _isMaximized ? 0.0 : 1.0;
-    self.view.layer.borderColor = UIColor.secondarySystemBackgroundColor.CGColor;
+    self.view.layer.borderWidth = _isMaximized ? 0.0 : 0.75;
+    self.view.layer.borderColor = [UIColor.separatorColor colorWithAlphaComponent:0.55].CGColor;
     
     [self attachGuestView];
     
@@ -248,69 +196,106 @@
     } @catch (__unused NSException *e) {}
 }
 
-// Custom v12: Gnoix-style title view — app icon, green status dot,
-// name and current scale percentage.
-- (void)setupTitleView {
-    UIStackView *stack = [[UIStackView alloc] init];
-    stack.axis = UILayoutConstraintAxisHorizontal;
-    stack.alignment = UIStackViewAlignmentCenter;
-    stack.spacing = 4;
-
-    self.titleStackView = stack;
-    UIImage *icon = [LCWindowMenuFacade iconForBundlePath:self.bundleId];
-    if (icon) {
-        UIImageView *iconView = [[UIImageView alloc] initWithImage:icon];
-        self.titleIconView = iconView;
-        iconView.contentMode = UIViewContentModeScaleAspectFill;
-        iconView.clipsToBounds = YES;
-        iconView.layer.cornerRadius = 5;
-        [iconView.widthAnchor constraintEqualToConstant:20].active = YES;
-        [iconView.heightAnchor constraintEqualToConstant:20].active = YES;
-        [stack addArrangedSubview:iconView];
+// Custom v16: Gnoix title bar, copied form factor
+// (GnoixFloatingWindowCardView.setupUI/layoutSubviews): blur bar
+// integrated into the window's top edge, icon 20pt at x=10, status
+// dot 7pt, name truncates, five 24pt round filled buttons at 3pt
+// spacing pinned to the trailing edge — never a floating layer,
+// never clipped away when the window narrows.
+- (UIButton *)titleBarButtonWithSymbol:(NSString *)symbol tint:(UIColor *)tint action:(SEL)action {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIImage *image = [UIImage systemImageNamed:symbol];
+    image = [image imageWithConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:15.0 weight:UIImageSymbolWeightSemibold]];
+    [button setImage:image forState:UIControlStateNormal];
+    button.tintColor = tint;
+    if (action) {
+        [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     }
+    [self.navigationBar addSubview:button];
+    return button;
+}
+
+- (void)setupTitleBar {
+    self.titleBlurView = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial]];
+    [self.navigationBar addSubview:self.titleBlurView];
+    self.titleSeparatorView = [[UIView alloc] init];
+    self.titleSeparatorView.backgroundColor = [UIColor.separatorColor colorWithAlphaComponent:0.35];
+    [self.navigationBar addSubview:self.titleSeparatorView];
+
+    UIImage *icon = [LCWindowMenuFacade iconForBundlePath:self.bundleId];
+    self.titleIconView = [[UIImageView alloc] initWithImage:icon ?: [UIImage systemImageNamed:@"app.fill"]];
+    self.titleIconView.contentMode = UIViewContentModeScaleAspectFit;
+    self.titleIconView.clipsToBounds = YES;
+    self.titleIconView.layer.cornerRadius = 5;
+    [self.navigationBar addSubview:self.titleIconView];
 
     self.statusDotView = [[UIView alloc] init];
     self.statusDotView.backgroundColor = UIColor.systemGreenColor;
-    self.statusDotView.layer.cornerRadius = 3;
-    [self.statusDotView.widthAnchor constraintEqualToConstant:6].active = YES;
-    [self.statusDotView.heightAnchor constraintEqualToConstant:6].active = YES;
-    [stack addArrangedSubview:self.statusDotView];
+    self.statusDotView.layer.cornerRadius = 3.5;
+    [self.navigationBar addSubview:self.statusDotView];
 
     self.titleLabel = [[UILabel alloc] init];
     self.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    self.titleLabel.textColor = UIColor.labelColor;
     self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    // Name truncates first; buttons never give up space.
-    [self.titleLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
-    [stack addArrangedSubview:self.titleLabel];
-    [self updateTitleLabel];
+    [self.navigationBar addSubview:self.titleLabel];
 
-    self.navigationItem.titleView = stack;
-    // Hard cap, tightened per-layout in viewDidLayoutSubviews.
-    self.titleWidthConstraint = [stack.widthAnchor constraintLessThanOrEqualToConstant:220];
-    self.titleWidthConstraint.active = YES;
+    self.menuButton = [self titleBarButtonWithSymbol:@"ellipsis.circle.fill" tint:UIColor.secondaryLabelColor action:nil];
+    self.menuButton.showsMenuAsPrimaryAction = YES;
+    self.menuButton.menu = [self buildWindowMenu];
+    self.pipButton = [self titleBarButtonWithSymbol:@"pip.enter" tint:UIColor.systemBlueColor action:@selector(togglePiP)];
+    self.minimizeButton = [self titleBarButtonWithSymbol:@"minus.circle.fill" tint:UIColor.systemYellowColor action:@selector(minimizeWindow)];
+    NSString *maxSymbol = _isMaximized ? @"arrow.down.right.and.arrow.up.left.circle.fill" : @"arrow.up.left.and.arrow.down.right.circle.fill";
+    self.maximizeButton = [self titleBarButtonWithSymbol:maxSymbol tint:UIColor.systemGreenColor action:@selector(maximizeWindow)];
+    self.closeButton = [self titleBarButtonWithSymbol:@"xmark.circle.fill" tint:UIColor.systemRedColor action:@selector(closeWindow)];
+    [self layoutTitleBar];
 }
 
-// Custom v13: keep all five title-bar buttons visible at any window
-// width — shrink the title view (hide scale %, then icon, truncate
-// name) instead of letting UINavigationBar clip the buttons away.
+// Manual frame layout, Gnoix metrics. Buttons are laid out first
+// from the trailing edge (leading edge in bottom-bar mode); the
+// name gets whatever remains and truncates — buttons always visible.
+- (void)layoutTitleBar {
+    CGFloat width = self.view.bounds.size.width;
+    CGFloat headerH = 38;
+    if (width <= 0) return;
+    self.titleBlurView.frame = CGRectMake(0, 0, width, headerH);
+    BOOL bottomBar = [NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"];
+    self.titleSeparatorView.frame = bottomBar ? CGRectMake(0, 0, width, 0.5) : CGRectMake(0, headerH - 0.5, width, 0.5);
+    CGFloat btnSize = 24, spacing = 3;
+    // PiP button drops out under 260pt, exactly like Gnoix.
+    BOOL showPiP = width >= 260;
+    self.pipButton.alpha = showPiP ? 1.0 : 0.0;
+    self.pipButton.userInteractionEnabled = showPiP;
+    NSMutableArray<UIButton *> *buttons = [NSMutableArray arrayWithObjects:self.closeButton, self.maximizeButton, self.minimizeButton, nil];
+    if (showPiP) [buttons addObject:self.pipButton];
+    [buttons addObject:self.menuButton];
+    if (bottomBar) {
+        CGFloat x = 8;
+        for (UIButton *btn in buttons) {
+            btn.frame = CGRectMake(x, (headerH - btnSize) * 0.5, btnSize, btnSize);
+            x += btnSize + spacing;
+        }
+        self.titleIconView.frame = CGRectMake(x + 4, 9, 20, 20);
+        self.statusDotView.frame = CGRectMake(CGRectGetMaxX(self.titleIconView.frame) + 5, 15.5, 7, 7);
+        CGFloat titleX = CGRectGetMaxX(self.statusDotView.frame) + 5;
+        self.titleLabel.frame = CGRectMake(titleX, 0, MAX(width - titleX - 32, 24), headerH);
+    } else {
+        self.titleIconView.frame = CGRectMake(10, 9, 20, 20);
+        self.statusDotView.frame = CGRectMake(35, 15.5, 7, 7);
+        CGFloat rightX = width - 8;
+        for (UIButton *btn in buttons) {
+            rightX -= btnSize;
+            btn.frame = CGRectMake(rightX, (headerH - btnSize) * 0.5, btnSize, btnSize);
+            rightX -= spacing;
+        }
+        self.titleLabel.frame = CGRectMake(47, 0, MAX(rightX - 47 - 4, 24), headerH);
+    }
+}
+
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    CGFloat width = self.view.bounds.size.width;
-    if (width <= 0) return;
-    // Reserve ~150pt for the five compact buttons + margins.
-    CGFloat cap = MAX(56, width - 158);
-    if (fabs(self.titleWidthConstraint.constant - cap) > 1) {
-        self.titleWidthConstraint.constant = cap;
-    }
-    BOOL narrow = width < 340;
-    BOOL veryNarrow = width < 260;
-    if (self.titleIconView.hidden != veryNarrow) {
-        self.titleIconView.hidden = veryNarrow;
-    }
-    if (self.statusDotView.hidden != veryNarrow) {
-        self.statusDotView.hidden = veryNarrow;
-    }
-    // Scale % is the first thing dropped when narrow.
+    [self layoutTitleBar];
+    BOOL narrow = self.view.bounds.size.width > 0 && self.view.bounds.size.width < 340;
     if (narrow != self.titleBarWasNarrow) {
         self.titleBarWasNarrow = narrow;
         [self updateTitleLabel];
@@ -600,7 +585,7 @@
         CGRect newFrame = CGRectMake(self.originalFrame.origin.x * maxFrame.size.width, self.originalFrame.origin.y * maxFrame.size.height, self.originalFrame.size.width, self.originalFrame.size.height);
         [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
             self.view.frame = newFrame;
-            self.view.layer.borderWidth = 1;
+            self.view.layer.borderWidth = 0.75;
             self.resizeHandle.alpha = 1;
             
             [self.appSceneVC updateSettingsWithBlock:updateSettingsBlock];
@@ -608,9 +593,9 @@
             [self.view layoutIfNeeded];
         } completion:^(BOOL finished) {
             self.isMaximized = NO;
-            UIImage *maximizeImage = [UIImage systemImageNamed:@"arrow.up.left.and.arrow.down.right.circle"];
-            UIImageConfiguration *maximizeConfig = [UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightMedium];
-            self.maximizeButton.image = [maximizeImage imageWithConfiguration:maximizeConfig];
+            UIImage *maximizeImage = [UIImage systemImageNamed:@"arrow.up.left.and.arrow.down.right.circle.fill"];
+            maximizeImage = [maximizeImage imageWithConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:15.0 weight:UIImageSymbolWeightSemibold]];
+            [self.maximizeButton setImage:maximizeImage forState:UIControlStateNormal];
         }];
     } else {
         updateSettingsBlock = ^(UIMutableApplicationSceneSettings *settings) {
@@ -628,9 +613,9 @@
             
             [self.view layoutIfNeeded];
         } completion:^(BOOL finished) {
-            UIImage *restoreImage = [UIImage systemImageNamed:@"arrow.down.right.and.arrow.up.left.circle"];
-            UIImageConfiguration *restoreConfig = [UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightMedium];
-            self.maximizeButton.image = [restoreImage imageWithConfiguration:restoreConfig];
+            UIImage *restoreImage = [UIImage systemImageNamed:@"arrow.down.right.and.arrow.up.left.circle.fill"];
+            restoreImage = [restoreImage imageWithConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:15.0 weight:UIImageSymbolWeightSemibold]];
+            [self.maximizeButton setImage:restoreImage forState:UIControlStateNormal];
         }];
     }
 }
@@ -742,55 +727,17 @@
     }];
 }
 
-- (void)adjustNavigationBarButtonSpacingWithNegativeSpacing:(CGFloat)spacing rightMargin:(CGFloat)margin {
-    if (!self.navigationBar) return;
-    [self findAndAdjustButtonBarStackView:self.navigationBar withSpacing:spacing rightMargin:margin];
-}
-
-- (void)findAndAdjustButtonBarStackView:(UIView *)view withSpacing:(CGFloat)spacing rightMargin:(CGFloat)margin {
-    for (UIView *subview in view.subviews) {
-        if ([subview isKindOfClass:NSClassFromString(@"_UIButtonBarStackView")]) {
-            if ([subview respondsToSelector:@selector(setSpacing:)]) {
-                [(_UIButtonBarStackView *)subview setSpacing:spacing];
-            }
-            
-            if (subview.superview) {
-                for (NSLayoutConstraint *constraint in subview.superview.constraints) {
-                    if ((constraint.firstItem == subview && constraint.firstAttribute == NSLayoutAttributeTrailing) ||
-                        (constraint.secondItem == subview && constraint.secondAttribute == NSLayoutAttributeTrailing)) {
-                        constraint.constant = (constraint.firstItem == subview) ? -margin : margin;
-                        break;
-                    }
-                }
-                
-                [subview setNeedsLayout];
-                [subview.superview setNeedsLayout];
-            }
-            
-            return;
-        }
-        
-        [self findAndAdjustButtonBarStackView:subview withSpacing:spacing rightMargin:margin];
-    }
-}
-
-
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     [self.view layoutIfNeeded];
     [UIView animateWithDuration:0.3 animations:^{
         BOOL bottomWindowBar = [change[NSKeyValueChangeNewKey] boolValue];
         if(bottomWindowBar) {
-            self.navigationItem.leftBarButtonItems = self.navigationItem.rightBarButtonItems;
-            self.navigationItem.rightBarButtonItems = nil;
             [self.view addArrangedSubview:self.navigationBar];
         } else {
-            self.navigationItem.rightBarButtonItems = self.navigationItem.leftBarButtonItems;
-            self.navigationItem.leftBarButtonItems = nil;
             [self.view insertArrangedSubview:self.navigationBar atIndex:0];
         }
-        
+        [self layoutTitleBar];
         [self updateVerticalConstraints];
-        [self adjustNavigationBarButtonSpacingWithNegativeSpacing:-16.0 rightMargin:-8.0];
         
         if(_isMaximized) {
             [self.appSceneVC updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
@@ -835,7 +782,7 @@
     [UIView animateWithDuration:0.3 animations:^{
         BOOL bottomWindowBar = [NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"];
         BOOL hideWindowBar = MultitaskDockManager.shared.isCollapsed && self.isMaximized;
-        CGFloat navBarHeight = hideWindowBar ? 0 : 44;
+        CGFloat navBarHeight = hideWindowBar ? 0 : 38;
         self.navigationBar.alpha = hideWindowBar ? 0 : 1;
         self.navigationBar.hidden = hideWindowBar;
         

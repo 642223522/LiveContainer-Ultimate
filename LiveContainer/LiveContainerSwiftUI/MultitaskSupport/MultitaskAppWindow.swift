@@ -303,11 +303,12 @@ struct MultitaskAppWindow: View {
             onRestart: { restartNativeGuest(appInfo: appInfo) }
         )
         .fixedSize()
-        // Custom v15: sit BELOW the system window title bar — at 8pt
-        // the button was mostly hidden under it on device, showing
-        // only a tiny capsule sliver （藏起来了）.
-        .padding(.top, 56)
-        .padding(.trailing, 12)
+        // Custom v16: small round button attached to the window's
+        // top-trailing corner below the system title bar — Gnoix has
+        // no floating capsule layer; the 88x40 menu pill floated,
+        // spaced wide and got clipped.
+        .padding(.top, 46)
+        .padding(.trailing, 8)
     }
 
     /// Native → virtual LIVE rehost (no restart): same guest VC gets
@@ -319,7 +320,13 @@ struct MultitaskAppWindow: View {
         if PiPManager.shared!.isPiP(withVC: vc) {
             PiPManager.shared!.stopPiP()
         }
-        let currentScene = sceneDelegate.window?.windowScene
+        // Custom v16: capture the NATIVE scene session from the
+        // guest's own window before rehosting. sceneDelegate.window
+        // is set from keyWindow in willConnectTo (often nil then),
+        // so requestSceneDestruction silently no-opped and the
+        // native card lingered in the app switcher.
+        let nativeSession = vc.view.window?.windowScene?.session
+        let currentScene = vc.view.window?.windowScene ?? sceneDelegate.window?.windowScene
         vc.prepareForRehost(toNative: false)
         guard LCWindowMenuFacade.switchGuestToVirtualLive(displayName: appInfo.displayName, bundleId: appInfo.bundleId, dataUUID: appInfo.dataUUID, vc: vc, excludingScene: currentScene) else {
             vc.finishRehost()
@@ -327,7 +334,7 @@ struct MultitaskAppWindow: View {
         }
         isMigrating = true
         MultitaskWindowManager.appDict.removeValue(forKey: appInfo.dataUUID)
-        requestSceneDestruction(isManual: true)
+        requestSceneDestruction(isManual: true, session: nativeSession)
     }
 
     private func restartNativeGuest(appInfo: MultitaskAppInfo) {
@@ -340,13 +347,18 @@ struct MultitaskAppWindow: View {
         requestSceneDestruction(isManual: true)
     }
 
-    private func requestSceneDestruction(isManual: Bool = false) {
+    private func requestSceneDestruction(isManual: Bool = false, session explicitSession: UISceneSession? = nil) {
         if isManual {
             didRequestManualClose = true
         }
-        guard let session = sceneDelegate.window?.windowScene?.session else { return }
+        guard let session = explicitSession ?? sceneDelegate.window?.windowScene?.session else { return }
         UIApplication.shared.requestSceneSessionDestruction(session, options: nil) { error in
+            // Custom v16: one retry — a failed destruction leaves a
+            // residual card in the app switcher.
             print(error)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                UIApplication.shared.requestSceneSessionDestruction(session, options: nil) { _ in }
+            }
         }
     }
 }
@@ -486,34 +498,22 @@ struct NativeWindowMenuButton: UIViewRepresentable {
     var onRestart: () -> Void
 
     func makeUIView(context: Context) -> UIButton {
-        var config = UIButton.Configuration.filled()
-        config.title = "菜单"
-        config.image = UIImage(systemName: "ellipsis.circle")
-        config.imagePadding = 5
-        config.cornerStyle = .capsule
-        config.baseBackgroundColor = UIColor.black.withAlphaComponent(0.55)
-        config.baseForegroundColor = .white
-        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
-            var attrs = attrs
-            attrs.font = .systemFont(ofSize: 15, weight: .semibold)
-            return attrs
-        }
-        config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14)
-        let button = UIButton(configuration: config)
+        let button = UIButton(type: .system)
+        let image = UIImage(systemName: "ellipsis.circle.fill",
+                            withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold))
+        button.setImage(image, for: .normal)
+        button.tintColor = .secondaryLabel
+        button.backgroundColor = UIColor.systemChromeMaterial.withAlphaComponent(0.85)
+        button.layer.cornerRadius = 14
+        button.clipsToBounds = true
         button.showsMenuAsPrimaryAction = true
         button.menu = buildMenu()
         button.accessibilityLabel = "窗口菜单"
-        button.layer.shadowColor = UIColor.black.cgColor
-        button.layer.shadowOpacity = 0.25
-        button.layer.shadowRadius = 6
-        button.layer.shadowOffset = CGSize(width: 0, height: 2)
         return button
     }
 
-    // Custom v15: explicit ideal size — the representable was sized
-    // down to a tiny icon capsule on device.
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIButton, context: Context) -> CGSize? {
-        CGSize(width: 88, height: 40)
+        CGSize(width: 28, height: 28)
     }
 
     func updateUIView(_ button: UIButton, context: Context) {
