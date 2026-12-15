@@ -101,7 +101,15 @@ struct LCSigningDaysPill: View {
             }
         }
         .sheet(isPresented: $showCard) {
-            LCSigningStatusCard(info: info)
+            // Custom v20: pill goes straight to the host signing page.
+            NavigationView {
+                LCIntegratedSigningView()
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("lc.common.close".loc) { showCard = false }
+                        }
+                    }
+            }
         }
     }
 

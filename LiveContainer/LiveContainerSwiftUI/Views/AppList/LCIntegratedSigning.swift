@@ -1,0 +1,751 @@
+//
+//  LCIntegratedSigning.swift
+//  LiveContainerSwiftUI
+//
+//  Custom v20: integrated signing, phase-2 route A first slice.
+//  Host native 签名 page sharing the embedded SideStore's own store:
+//  guest defaults plist + Library/anisette-*.json + Documents/
+//  anisette-servers.json under Documents/SideStore, and the shared
+//  keychain (service com.SideStore.SideStore) for account/adiPb.
+//  Same store = same account/cert pool as embedded Side; no second
+//  identity is ever created here. Embedded Side stays as fallback.
+//  Headless login via Side facade/XPC is v21; this slice ships the
+//  page, account/node/override management, health check and the
+//  existing headless refresh intent, with login honestly labeled
+//  as opening embedded SideStore.
+//
+
+import SwiftUI
+import UIKit
+import Security
+
+// MARK: - Shared store access
+
+enum LCSideSharedStore {
+    static let jkcoxsonURL = "https://mac-ani.jkcoxson.com"
+    static let aniFamilyURL = "https://ani.sidestore.io"
+    static let serversSourceURL = "https://servers.sidestore.io/servers.json"
+    static let keychainService = "com.SideStore.SideStore"
+
+    static var sideHome: URL { LCPath.docPath.appendingPathComponent("SideStore", isDirectory: true) }
+    static var libraryDir: URL { sideHome.appendingPathComponent("Library", isDirectory: true) }
+    static var preferencesDir: URL { libraryDir.appendingPathComponent("Preferences", isDirectory: true) }
+    static var configFileURL: URL { libraryDir.appendingPathComponent("anisette-config.json") }
+    static var serverHeadersFileURL: URL { libraryDir.appendingPathComponent("anisette-server-headers.json") }
+    static var serversFileURL: URL {
+        sideHome.appendingPathComponent("Documents", isDirectory: true)
+            .appendingPathComponent("anisette-servers.json")
+    }
+
+    /// The guest's defaults plist. Prefer a plist that already carries
+    /// Side keys; otherwise the canonical bundle-id name.
+    static func defaultsPlistURL() -> URL {
+        let fm = FileManager.default
+        if let files = try? fm.contentsOfDirectory(at: preferencesDir, includingPropertiesForKeys: nil) {
+            for file in files where file.pathExtension == "plist" {
+                if let dict = loadPlist(file),
+                   dict["menuAnisetteURL"] != nil || dict["useOnDeviceAnisette"] != nil
+                    || dict["customAnisetteClientInfo"] != nil {
+                    return file
+                }
+            }
+            if let named = files.first(where: { $0.lastPathComponent == "com.SideStore.SideStore.plist" }) {
+                return named
+            }
+        }
+        return preferencesDir.appendingPathComponent("com.SideStore.SideStore.plist")
+    }
+
+    static func loadPlist(_ url: URL) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: url),
+              let obj = try? PropertyListSerialization.propertyList(from: data, format: nil),
+              let dict = obj as? [String: Any] else { return nil }
+        return dict
+    }
+
+    static func loadDefaults() -> [String: Any] {
+        loadPlist(defaultsPlistURL()) ?? [:]
+    }
+
+    @discardableResult
+    static func saveDefaults(_ dict: [String: Any]) -> Bool {
+        let url = defaultsPlistURL()
+        try? FileManager.default.createDirectory(at: preferencesDir, withIntermediateDirectories: true)
+        guard let data = try? PropertyListSerialization.data(fromPropertyList: dict, format: .binary, options: 0)
+        else { return false }
+        do {
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    static func updateDefaults(_ mutate: (inout [String: Any]) -> Void) {
+        var dict = loadDefaults()
+        mutate(&dict)
+        saveDefaults(dict)
+    }
+
+    // MARK: Keychain (shared with embedded Side; never reads password)
+
+    static func keychainString(account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func keychainExists(account: String) -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+        ]
+        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+    }
+
+    @discardableResult
+    static func keychainDelete(account: String) -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+}
+
+struct LCAnisetteServerItem: Codable, Identifiable, Hashable {
+    var name: String
+    var address: String
+    var isHidden: Bool
+    var id: String { address }
+}
+
+// MARK: - View model
+
+@MainActor
+final class LCIntegratedSigningModel: ObservableObject {
+    @Published var accountEmail: String? = nil
+    @Published var accountKnown = false
+    @Published var hasCertificate = false
+    @Published var hasAdiPb = false
+    @Published var pairingExists = false
+    @Published var profile: LCSigningProfileInfo? = nil
+
+    @Published var servers: [LCAnisetteServerItem] = []
+    @Published var currentServerURL: String = ""
+    @Published var rotationEnabled = true
+    @Published var onDeviceAnisette = false
+    @Published var serversLoading = false
+
+    @Published var overrideFields: [String: String] = [:]
+    @Published var serverHeadersJSON = "{}"
+    @Published var busyMessage: String? = nil
+    @Published var statusMessage: String? = nil
+
+    @Published var healthLoopback: String? = nil
+    @Published var healthAnisette: String? = nil
+    @Published var healthApple: String? = nil
+    @Published var healthRunning = false
+
+    @Published var refreshing = false
+    @Published var refreshProgress: Double = 0
+
+    static let overrideKeys: [(defaultsKey: String, jsonKey: String, label: String)] = [
+        ("customAnisetteClientInfo", "clientInfo", "Client Info"),
+        ("customAnisetteUserAgent", "userAgent", "User Agent"),
+        ("customAnisetteDeviceID", "customDeviceID", "Device ID"),
+        ("customAnisetteLocalUserID", "customLocalUserID", "Local User ID"),
+        ("customAnisetteLocale", "customLocale", "Locale"),
+        ("customAnisetteTimeZone", "customTimeZone", "Time Zone"),
+        ("customAnisetteXcodeVersion", "customXcodeVersion", "Xcode Version"),
+        ("customAnisetteSerialNumber", "customSerialNumber", "Serial Number"),
+        ("customAnisetteRoutingInfo", "customRoutingInfo", "Routing Info"),
+    ]
+
+    func reload() {
+        profile = LCSigningProfileInfo.load()
+        accountEmail = LCSideSharedStore.keychainString(account: "appleIDEmailAddress")
+        accountKnown = accountEmail != nil
+        hasCertificate = LCSideSharedStore.keychainExists(account: "signingCertificate")
+        hasAdiPb = LCSideSharedStore.keychainExists(account: "adiPb")
+        pairingExists = FileManager.default.fileExists(atPath: LCPath.sideStorePairingFilePath.path)
+
+        seedJkcoxsonIfNeeded()
+        let defaults = LCSideSharedStore.loadDefaults()
+        currentServerURL = (defaults["menuAnisetteURL"] as? String) ?? ""
+        rotationEnabled = !((defaults["disableAnisetteRotation"] as? Bool) ?? false)
+        onDeviceAnisette = (defaults["useOnDeviceAnisette"] as? Bool) ?? true
+        loadServersFromDisk()
+        loadOverride(defaults: defaults)
+        loadServerHeaders()
+    }
+
+    /// jkcoxson is the seeded default: only replaces unset / ani-family
+    /// default, never a node the user picked.
+    private func seedJkcoxsonIfNeeded() {
+        let defaults = LCSideSharedStore.loadDefaults()
+        let current = (defaults["menuAnisetteURL"] as? String) ?? ""
+        if current.isEmpty || current == LCSideSharedStore.aniFamilyURL {
+            LCSideSharedStore.updateDefaults { $0["menuAnisetteURL"] = LCSideSharedStore.jkcoxsonURL }
+        }
+        if defaults["useOnDeviceAnisette"] == nil {
+            // On-device Anisette stays off by default in our setup;
+            // only seed when Side has never written the key.
+            LCSideSharedStore.updateDefaults { $0["useOnDeviceAnisette"] = false }
+        }
+    }
+
+    private func loadServersFromDisk() {
+        if let data = try? Data(contentsOf: LCSideSharedStore.serversFileURL),
+           let items = try? JSONDecoder().decode([LCAnisetteServerItem].self, from: data) {
+            servers = items.filter { !$0.isHidden }
+        }
+        if servers.isEmpty {
+            servers = [LCAnisetteServerItem(name: "jkcoxson (mac-ani)", address: LCSideSharedStore.jkcoxsonURL, isHidden: false)]
+        }
+        if !currentServerURL.isEmpty,
+           !servers.contains(where: { $0.address == currentServerURL }) {
+            servers.insert(LCAnisetteServerItem(name: URL(string: currentServerURL)?.host ?? currentServerURL,
+                                               address: currentServerURL, isHidden: false), at: 0)
+        }
+    }
+
+    func fetchServerCatalog() async {
+        serversLoading = true
+        defer { serversLoading = false }
+        guard let url = URL(string: LCSideSharedStore.serversSourceURL) else { return }
+        do {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 15
+            let (data, _) = try await URLSession.shared.data(for: request)
+            struct Catalog: Decodable {
+                struct Server: Decodable { var name: String; var address: String }
+                var servers: [Server]
+            }
+            var fetched: [LCAnisetteServerItem] = []
+            if let catalog = try? JSONDecoder().decode(Catalog.self, from: data) {
+                fetched = catalog.servers.map { LCAnisetteServerItem(name: $0.name, address: $0.address, isHidden: false) }
+            } else if let list = try? JSONDecoder().decode([Catalog.Server].self, from: data) {
+                fetched = list.map { LCAnisetteServerItem(name: $0.name, address: $0.address, isHidden: false) }
+            }
+            guard !fetched.isEmpty else {
+                statusMessage = "节点目录拉取失败：返回为空"
+                return
+            }
+            // jkcoxson pinned first, current selection preserved.
+            fetched.removeAll { $0.address == LCSideSharedStore.jkcoxsonURL }
+            fetched.insert(LCAnisetteServerItem(name: "jkcoxson (mac-ani)", address: LCSideSharedStore.jkcoxsonURL, isHidden: false), at: 0)
+            servers = fetched
+            if let encoded = try? JSONEncoder().encode(fetched) {
+                try? FileManager.default.createDirectory(
+                    at: LCSideSharedStore.serversFileURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true)
+                try? encoded.write(to: LCSideSharedStore.serversFileURL, options: .atomic)
+            }
+            statusMessage = "节点目录已同步（\(fetched.count) 个），与内嵌 SideStore 共用"
+        } catch {
+            statusMessage = "节点目录拉取失败：\(error.localizedDescription)"
+        }
+    }
+
+    func selectServer(_ address: String) {
+        currentServerURL = address
+        LCSideSharedStore.updateDefaults { $0["menuAnisetteURL"] = address }
+        statusMessage = "已切换节点，内嵌 SideStore 下次启动生效"
+    }
+
+    func setRotation(_ enabled: Bool) {
+        rotationEnabled = enabled
+        LCSideSharedStore.updateDefaults { $0["disableAnisetteRotation"] = !enabled }
+    }
+
+    func setOnDevice(_ enabled: Bool) {
+        onDeviceAnisette = enabled
+        LCSideSharedStore.updateDefaults { $0["useOnDeviceAnisette"] = enabled }
+    }
+
+    // MARK: Override （远程服务器覆盖）
+
+    private func loadOverride(defaults: [String: Any]) {
+        var fileConfig: [String: String] = [:]
+        if let data = try? Data(contentsOf: LCSideSharedStore.configFileURL),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for (key, value) in obj {
+                if let string = value as? String { fileConfig[key] = string }
+            }
+        }
+        var fields: [String: String] = [:]
+        for entry in Self.overrideKeys {
+            let fromDefaults = defaults[entry.defaultsKey] as? String
+            fields[entry.defaultsKey] = (fromDefaults?.isEmpty == false ? fromDefaults : fileConfig[entry.jsonKey]) ?? ""
+        }
+        overrideFields = fields
+    }
+
+    private func loadServerHeaders() {
+        if let data = try? Data(contentsOf: LCSideSharedStore.serverHeadersFileURL),
+           let obj = try? JSONSerialization.jsonObject(with: data),
+           let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+           let string = String(data: pretty, encoding: .utf8) {
+            serverHeadersJSON = string
+        } else {
+            serverHeadersJSON = "{}"
+        }
+    }
+
+    /// 远程服务器同步：GET <current node>/v3/client_info, same as
+    /// embedded Side's fetchFreshFromServer.
+    func fetchRemoteClientInfo() async {
+        busyMessage = "正在从远程服务器同步…"
+        defer { busyMessage = nil }
+        guard let base = URL(string: currentServerURL) else {
+            statusMessage = "同步失败：当前节点地址无效"
+            return
+        }
+        let url = base.appendingPathComponent("v3").appendingPathComponent("client_info")
+        do {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 10
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+                statusMessage = "同步失败：服务器返回 \(http.statusCode)"
+                return
+            }
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: String] else {
+                statusMessage = "同步失败：服务器返回不是有效 JSON"
+                return
+            }
+            var existing: [String: String] = [:]
+            if let old = try? Data(contentsOf: LCSideSharedStore.serverHeadersFileURL),
+               let obj = try? JSONSerialization.jsonObject(with: old) as? [String: String] {
+                existing = obj
+            }
+            for (key, value) in json { existing[key] = value }
+            try? FileManager.default.createDirectory(at: LCSideSharedStore.libraryDir, withIntermediateDirectories: true)
+            if let encoded = try? JSONSerialization.data(withJSONObject: existing, options: [.prettyPrinted, .sortedKeys]) {
+                try? encoded.write(to: LCSideSharedStore.serverHeadersFileURL, options: .atomic)
+            }
+            loadServerHeaders()
+            statusMessage = "已同步远程服务器配置（\(base.host ?? currentServerURL)），点「另存为覆盖项」生效"
+        } catch {
+            statusMessage = "同步失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 另存为覆盖项：map fetched server headers into override fields
+    /// and save, same key mapping as embedded Side.
+    func saveFetchedAsOverride() {
+        guard let data = try? Data(contentsOf: LCSideSharedStore.serverHeadersFileURL),
+              let headers = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+              !headers.isEmpty else {
+            statusMessage = "没有已同步的远程配置，先点「远程服务器同步」"
+            return
+        }
+        func pick(_ keys: [String]) -> String? {
+            for key in keys { if let value = headers[key] { return value } }
+            return nil
+        }
+        let mapping: [(String, [String])] = [
+            ("customAnisetteClientInfo", ["client_info", "clientInfo", "X-Mme-Client-Info"]),
+            ("customAnisetteUserAgent", ["user_agent", "userAgent", "User-Agent"]),
+            ("customAnisetteDeviceID", ["custom_device_id", "customDeviceID", "X-Mme-Device-Id", "deviceUniqueIdentifier"]),
+            ("customAnisetteLocalUserID", ["custom_local_user_id", "customLocalUserID", "X-Apple-I-MD-LU", "localUserID"]),
+            ("customAnisetteLocale", ["custom_locale", "customLocale", "X-Apple-Locale", "locale"]),
+            ("customAnisetteTimeZone", ["custom_time_zone", "customTimeZone", "X-Apple-I-TimeZone", "timeZone"]),
+            ("customAnisetteSerialNumber", ["custom_serial_number", "customSerialNumber", "X-Apple-I-SRL-NO", "serialNumber"]),
+            ("customAnisetteRoutingInfo", ["custom_routing_info", "customRoutingInfo", "X-Apple-I-MD-RINFO", "routingInfo"]),
+            ("customAnisetteXcodeVersion", ["custom_xcode_version", "customXcodeVersion", "X-Xcode-Version", "xcodeVersion"]),
+        ]
+        for (defaultsKey, candidates) in mapping {
+            if let value = pick(candidates) {
+                overrideFields[defaultsKey] = value
+            }
+        }
+        saveOverride()
+        statusMessage = "已另存为覆盖项并保存，内嵌 SideStore 下次启动生效"
+    }
+
+    /// 保存覆盖项：write defaults keys + anisette-config.json, the
+    /// exact pair embedded Side's saveConfig writes.
+    func saveOverride() {
+        LCSideSharedStore.updateDefaults { dict in
+            for entry in Self.overrideKeys {
+                let value = overrideFields[entry.defaultsKey] ?? ""
+                if value.isEmpty {
+                    dict.removeValue(forKey: entry.defaultsKey)
+                } else {
+                    dict[entry.defaultsKey] = value
+                }
+            }
+        }
+        var fileConfig: [String: String] = [:]
+        for entry in Self.overrideKeys {
+            let value = overrideFields[entry.defaultsKey] ?? ""
+            if entry.jsonKey == "clientInfo" || entry.jsonKey == "userAgent" || !value.isEmpty {
+                fileConfig[entry.jsonKey] = value
+            }
+        }
+        try? FileManager.default.createDirectory(at: LCSideSharedStore.libraryDir, withIntermediateDirectories: true)
+        if let data = try? JSONSerialization.data(withJSONObject: fileConfig, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: LCSideSharedStore.configFileURL, options: .atomic)
+        }
+        statusMessage = "覆盖项已保存，内嵌 SideStore 下次启动生效"
+    }
+
+    func clearOverride() {
+        for entry in Self.overrideKeys { overrideFields[entry.defaultsKey] = "" }
+        saveOverride()
+        statusMessage = "覆盖项已清空"
+    }
+
+    /// Reset adi.pb exactly as embedded Side does: sign out keeping
+    /// the certificate, drop adiPb, optionally keep header overrides.
+    /// This logs the account out; certificate pool is untouched.
+    func resetAdiPb(keepHeaders: Bool) {
+        LCSideSharedStore.keychainDelete(account: "adiPb")
+        LCSideSharedStore.keychainDelete(account: "appleIDEmailAddress")
+        LCSideSharedStore.keychainDelete(account: "appleIDPassword")
+        LCSideSharedStore.keychainDelete(account: "appleIDAdsid")
+        LCSideSharedStore.keychainDelete(account: "appleIDXcodeToken")
+        LCSideSharedStore.updateDefaults { $0["keepAnisetteHeadersAfterLogout"] = keepHeaders }
+        if !keepHeaders {
+            clearOverride()
+        }
+        reload()
+        statusMessage = keepHeaders
+            ? "adi.pb 已重置（保留覆盖项），已退出登录，证书保留。重新登录走内嵌 SideStore"
+            : "adi.pb 已重置（覆盖项已清），已退出登录，证书保留。重新登录走内嵌 SideStore"
+    }
+
+    // MARK: Health check
+
+    func runHealthCheck() async {
+        healthRunning = true
+        defer { healthRunning = false }
+        let probe = await LCLocalDevVPNCoordinator.probeLoopbackAsync()
+        healthLoopback = probe.isReachable ? "通（\(probe.summaryText)）" : "不通（\(probe.summaryText)）"
+
+        if onDeviceAnisette {
+            healthAnisette = "设备端模式（不走远程节点）"
+        } else if let base = URL(string: currentServerURL) {
+            let url = base.appendingPathComponent("v3").appendingPathComponent("client_info")
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 10
+            do {
+                let (_, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse {
+                    healthAnisette = http.statusCode < 400
+                        ? "通（\(base.host ?? "")，HTTP \(http.statusCode)）"
+                        : "异常（HTTP \(http.statusCode)）"
+                } else {
+                    healthAnisette = "通（\(base.host ?? "")）"
+                }
+            } catch {
+                healthAnisette = "不通：\(error.localizedDescription)"
+            }
+        } else {
+            healthAnisette = "未配置节点"
+        }
+
+        if let url = URL(string: "https://gsa.apple.com/grandslam/GsService2") {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 10
+            do {
+                let (_, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse {
+                    healthApple = "可达（HTTP \(http.statusCode)）"
+                } else {
+                    healthApple = "可达"
+                }
+            } catch {
+                healthApple = "不通：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: Refresh (existing headless intent; shortcut flow untouched)
+
+    func refreshAll() async {
+        guard !refreshing else { return }
+        refreshing = true
+        refreshProgress = 0
+        defer { refreshing = false }
+        if #available(iOS 17.0, *) {
+            let intent = RefreshAllAppsIntent()
+            let observation = intent.progress.observe(\.fractionCompleted, options: [.new]) { [weak self] progress, _ in
+                Task { @MainActor in self?.refreshProgress = progress.fractionCompleted }
+            }
+            defer { observation.invalidate() }
+            do {
+                _ = try await intent.perform()
+                refreshProgress = 1
+                statusMessage = "刷新完成"
+                reload()
+            } catch {
+                statusMessage = "刷新失败：\(error.localizedDescription)"
+            }
+        } else {
+            statusMessage = "当前系统版本不支持无头刷新，请打开内嵌 SideStore 刷新"
+        }
+    }
+}
+
+// MARK: - Page
+
+struct LCIntegratedSigningView: View {
+    @StateObject private var model = LCIntegratedSigningModel()
+    @State private var showResetAdi = false
+    @State private var keepHeadersOnReset = true
+    @State private var showOverrideEditor = false
+
+    var body: some View {
+        Form {
+            accountSection
+            refreshSection
+            anisetteSection
+            overrideSection
+            healthSection
+            fallbackSection
+        }
+        .navigationTitle("签名")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { model.reload() }
+        .alert(isPresented: $showResetAdi) {
+            Alert(
+                title: Text("重置 adi.pb？"),
+                message: Text("会退出当前 Apple ID 登录并清除 adi.pb，签名证书保留。\(keepHeadersOnReset ? "覆盖项保留。" : "覆盖项一并清空。")"),
+                primaryButton: .destructive(Text("重置")) {
+                    model.resetAdiPb(keepHeaders: keepHeadersOnReset)
+                },
+                secondaryButton: .cancel(Text("取消"))
+            )
+        }
+    }
+
+    private var accountSection: some View {
+        Section {
+            HStack {
+                Image(systemName: "person.crop.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(.blue)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.accountEmail ?? "未登录 / 读不到账号")
+                        .font(.headline)
+                    Text(accountSubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let days = model.profile?.daysRemaining {
+                    Text(model.profile?.isExpired == true ? "已过期" : "\(days) 天")
+                        .font(.headline)
+                        .foregroundStyle(days <= 1 ? .red : (days <= 3 ? .orange : .green))
+                }
+            }
+            if let expiration = model.profile?.expirationDate {
+                row("签名到期", expiration.formatted(date: .abbreviated, time: .shortened))
+            }
+            if let team = model.profile?.teamName {
+                row("Team", team)
+            }
+            row("签名证书", model.hasCertificate ? "已保存（与内嵌 SideStore 共用）" : "未检测到")
+            row("adi.pb", model.hasAdiPb ? "已保存" : "无")
+            row("设备配对", model.pairingExists ? "配对文件已就绪" : "未检测到配对文件")
+        } header: {
+            Text("账号")
+        } footer: {
+            Text("与内嵌 SideStore 共用同一账号和证书池，不会新建证书。宿主内登录（免跳客人）下一版做，本版登录走内嵌 SideStore。")
+        }
+    }
+
+    private var accountSubtitle: String {
+        if model.accountKnown {
+            return "已登录（与内嵌 SideStore 同一账号）"
+        }
+        return "登录请打开内嵌 SideStore，登录后这里同步显示"
+    }
+
+    private var refreshSection: some View {
+        Section {
+            Button {
+                Task { await model.refreshAll() }
+            } label: {
+                HStack {
+                    Label(model.refreshing ? "刷新中…" : "立即刷新签名", systemImage: "arrow.clockwise")
+                    Spacer()
+                    if model.refreshing {
+                        ProgressView(value: model.refreshProgress)
+                            .frame(width: 90)
+                    }
+                }
+            }
+            .disabled(model.refreshing)
+            if let status = model.statusMessage {
+                Text(status)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let busy = model.busyMessage {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(busy).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("刷新")
+        } footer: {
+            Text("走现有无头刷新链路（与快捷指令同一条），06:30 自动刷新不受影响。")
+        }
+    }
+
+    private var anisetteSection: some View {
+        Section {
+            Toggle("设备端 Anisette", isOn: Binding(
+                get: { model.onDeviceAnisette },
+                set: { model.setOnDevice($0) }
+            ))
+            Toggle("自动轮换节点", isOn: Binding(
+                get: { model.rotationEnabled },
+                set: { model.setRotation($0) }
+            ))
+            .disabled(model.onDeviceAnisette)
+            ForEach(model.servers) { server in
+                Button {
+                    model.selectServer(server.address)
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(server.name).foregroundStyle(.primary)
+                            Text(server.address)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        if server.address == model.currentServerURL {
+                            Image(systemName: "checkmark")
+                                .foregroundStyle(.blue)
+                        }
+                    }
+                }
+                .disabled(model.onDeviceAnisette)
+            }
+            Button {
+                Task { await model.fetchServerCatalog() }
+            } label: {
+                HStack {
+                    Label("同步节点目录", systemImage: "arrow.triangle.2.circlepath")
+                    Spacer()
+                    if model.serversLoading { ProgressView() }
+                }
+            }
+        } header: {
+            Text("Anisette 节点")
+        } footer: {
+            Text("默认 jkcoxson（mac-ani.jkcoxson.com）。切换与开关写入内嵌 SideStore 共用存储，下次启动客人时生效。")
+        }
+    }
+
+    private var overrideSection: some View {
+        Section {
+            Button {
+                Task { await model.fetchRemoteClientInfo() }
+            } label: {
+                Label("远程服务器同步", systemImage: "icloud.and.arrow.down")
+            }
+            Button {
+                model.saveFetchedAsOverride()
+            } label: {
+                Label("另存为覆盖项", systemImage: "square.and.arrow.down.on.square")
+            }
+            DisclosureGroup("查看 / 编辑覆盖项", isExpanded: $showOverrideEditor) {
+                ForEach(LCIntegratedSigningModel.overrideKeys, id: \.defaultsKey) { entry in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(entry.label)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField(entry.label, text: Binding(
+                            get: { model.overrideFields[entry.defaultsKey] ?? "" },
+                            set: { model.overrideFields[entry.defaultsKey] = $0 }
+                        ))
+                        .font(.system(.footnote, design: .monospaced))
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    }
+                }
+                Button("保存覆盖项") { model.saveOverride() }
+                Button("清空覆盖项", role: .destructive) { model.clearOverride() }
+            }
+            DisclosureGroup("远程服务器返回内容") {
+                Text(model.serverHeadersJSON)
+                    .font(.system(.caption2, design: .monospaced))
+                    .textSelection(.enabled)
+            }
+            Toggle("重置时保留覆盖项（Keep header customizations）", isOn: $keepHeadersOnReset)
+            Button(role: .destructive) {
+                showResetAdi = true
+            } label: {
+                Label("重置 adi.pb", systemImage: "arrow.counterclockwise.circle")
+            }
+        } header: {
+            Text("Anisette 客户端配置覆盖")
+        } footer: {
+            Text("503 修复流程：关设备端 Anisette → 选 jkcoxson 节点 → 远程服务器同步 → 另存为覆盖项 → 勾保留覆盖项重置 adi.pb → 重新登录。")
+        }
+    }
+
+    private var healthSection: some View {
+        Section {
+            Button {
+                Task { await model.runHealthCheck() }
+            } label: {
+                HStack {
+                    Label("服务链路体检", systemImage: "stethoscope")
+                    Spacer()
+                    if model.healthRunning { ProgressView() }
+                }
+            }
+            .disabled(model.healthRunning)
+            if let value = model.healthLoopback { row("本机回环 10.7.0.1", value) }
+            if let value = model.healthAnisette { row("Anisette 节点", value) }
+            if let value = model.healthApple { row("Apple 登录服务", value) }
+        } header: {
+            Text("体检")
+        }
+    }
+
+    private var fallbackSection: some View {
+        Section {
+            Button {
+                LCUtils.openSideStoreWithLoopbackCheck(autoRefreshAll: false)
+            } label: {
+                Label("打开内嵌 SideStore（登录 / 救急）", systemImage: "wrench.and.screwdriver")
+            }
+        } footer: {
+            Text("内嵌 SideStore 保留不删。宿主内直接登录下一版（v21）做。")
+        }
+    }
+
+    private func row(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title).foregroundStyle(.secondary)
+            Spacer()
+            Text(value).multilineTextAlignment(.trailing)
+        }
+    }
+}

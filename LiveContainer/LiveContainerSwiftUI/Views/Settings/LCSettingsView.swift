@@ -112,6 +112,26 @@ struct LCSettingsView: View {
     var body: some View {
         NavigationView {
             Form {
+                // Custom v20: signing entry at top of LC设置.
+                if UserDefaults.sideStoreExist() {
+                    Section {
+                        NavigationLink {
+                            LCLazyNavigationDestination {
+                                LCIntegratedSigningView()
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Label("签名", systemImage: "checkmark.seal.fill")
+                                    .font(.headline)
+                                Text("账号 / Anisette 节点与覆盖 / 立即刷新 / 体检")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+
                 languageSection
 
                 Section {
