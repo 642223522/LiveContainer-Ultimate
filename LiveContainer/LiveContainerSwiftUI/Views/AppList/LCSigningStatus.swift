@@ -58,8 +58,8 @@ struct LCSigningProfileInfo {
     private static func extractPlist(from data: Data) -> [String: Any]? {
         // The plist XML sits inside the CMS blob between <?xml and </plist>.
         let nsData = data as NSData
-        let start = nsData.range(of: Data("<?xml".utf8))
-        let end = nsData.range(of: Data("</plist>".utf8))
+        let start = nsData.range(of: Data("<?xml".utf8), options: [], in: NSRange(location: 0, length: nsData.length))
+        let end = nsData.range(of: Data("</plist>".utf8), options: [], in: NSRange(location: 0, length: nsData.length))
         guard start.location != NSNotFound, end.location != NSNotFound else {
             return nil
         }

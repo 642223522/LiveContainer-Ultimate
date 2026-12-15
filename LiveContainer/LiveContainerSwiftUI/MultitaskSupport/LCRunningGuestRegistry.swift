@@ -186,7 +186,7 @@ import UIKit
         let hostScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
         guard let rootVC = hostScene?.keyWindow?.rootViewController else { return false }
         guard #available(iOS 16.0, *) else { return false }
-        let decorated = DecoratedAppSceneViewController(windowName: displayName, bundleId: bundleId, dataUUID: dataUUID, rootVC: rootVC)
+        guard let decorated = DecoratedAppSceneViewController(windowName: displayName, bundleId: bundleId, dataUUID: dataUUID, rootVC: rootVC) else { return false }
         // Delegate can be nilled by the window move; re-wire explicitly.
         decorated.appSceneVC.delegate = decorated
         decorated.view.autoresizingMask = [.flexibleTopMargin, .flexibleLeftMargin, .flexibleRightMargin, .flexibleBottomMargin]
