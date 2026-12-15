@@ -255,6 +255,12 @@
 // from the trailing edge (leading edge in bottom-bar mode); the
 // name gets whatever remains and truncates — buttons always visible.
 - (void)layoutTitleBar {
+    // Custom v17 crash fix: init runs setupDecoratedView before
+    // setupTitleBar, and its layout pass reaches here via
+    // viewDidLayoutSubviews while the buttons are still nil —
+    // addObject:nil crashed guest launch. Bail until built;
+    // setupTitleBar calls layoutTitleBar again once they exist.
+    if (!self.menuButton || !self.closeButton) return;
     CGFloat width = self.view.bounds.size.width;
     CGFloat headerH = 38;
     if (width <= 0) return;
@@ -266,9 +272,12 @@
     BOOL showPiP = width >= 260;
     self.pipButton.alpha = showPiP ? 1.0 : 0.0;
     self.pipButton.userInteractionEnabled = showPiP;
-    NSMutableArray<UIButton *> *buttons = [NSMutableArray arrayWithObjects:self.closeButton, self.maximizeButton, self.minimizeButton, nil];
-    if (showPiP) [buttons addObject:self.pipButton];
-    [buttons addObject:self.menuButton];
+    NSMutableArray<UIButton *> *buttons = [NSMutableArray array];
+    for (id btn in @[self.closeButton ?: [NSNull null], self.maximizeButton ?: [NSNull null], self.minimizeButton ?: [NSNull null]]) {
+        if ([btn isKindOfClass:UIButton.class]) [buttons addObject:btn];
+    }
+    if (showPiP && self.pipButton) [buttons addObject:self.pipButton];
+    if (self.menuButton) [buttons addObject:self.menuButton];
     if (bottomBar) {
         CGFloat x = 8;
         for (UIButton *btn in buttons) {
