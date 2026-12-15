@@ -159,6 +159,13 @@ struct MultitaskAppWindow: View {
     @State private var keepAliveOn = false
     @EnvironmentObject var sceneDelegate: SceneDelegate
     @Environment(\.openWindow) var openWindow
+    // Custom v19: SwiftUI-managed WindowGroup scenes must be closed
+    // through SwiftUI (dismissWindow, iOS 17+); a UIKit destruction
+    // request alone leaves the session in the app switcher because
+    // SwiftUI's scene graph still considers the window open and
+    // restores it. The action is captured by a helper view below
+    // because this struct is iOS 16.1-available.
+    @State private var dismissWindowBox = DismissWindowBox()
     @AppStorage("LCMultitaskMode", store: LCUtils.appGroupUserDefault) var multitaskMode: MultitaskMode = .virtualWindow
     @AppStorage("LCSkipTerminatedScreen", store: LCUtils.appGroupUserDefault) var skipTerminatedScreen = false
     @AppStorage("LCBackgroundAutoRestartEnabled", store: LCUtils.appGroupUserDefault) var backgroundAutoRestart = true
@@ -193,6 +200,7 @@ struct MultitaskAppWindow: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .ignoresSafeArea(.all, edges: .all)
+            .background { dismissWindowCapture }
             .navigationTitle(Text("\(appInfo.displayName) - \(String(pid))"))
             .overlay(alignment: .topTrailing) {
                 nativeWindowMenu(appInfo: appInfo)
@@ -274,6 +282,15 @@ struct MultitaskAppWindow: View {
         }
     }
     
+    @ViewBuilder
+    private var dismissWindowCapture: some View {
+        if #available(iOS 17.0, *) {
+            DismissWindowCaptureView(box: dismissWindowBox)
+        } else {
+            Color.clear
+        }
+    }
+
     /// Custom v14/v15: native-window menu attached directly to the guest
     /// window (UIKit button pinned inside the window's top-trailing
     /// corner, menu anchored to it). v13's SwiftUI Menu overlay
@@ -334,11 +351,13 @@ struct MultitaskAppWindow: View {
         }
         isMigrating = true
         MultitaskWindowManager.appDict.removeValue(forKey: appInfo.dataUUID)
-        // Custom v18: session was captured above BEFORE the guest VC
-        // was detached from this native window; destroy on the next
-        // runloop turn so rehosting into the decorated window has
-        // fully landed first.
-        DispatchQueue.main.async {
+        // Custom v19: close this SwiftUI window through SwiftUI
+        // first (dismissWindow removes the switcher card); UIKit
+        // session destruction is only a fallback if the session is
+        // still connected afterwards. v16-v18 relied on UIKit
+        // destruction alone and the card lingered every time.
+        dismissWindowBox.action?(appInfo.dataUUID)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
             requestSceneDestruction(isManual: true, session: nativeSession)
         }
     }
@@ -356,6 +375,11 @@ struct MultitaskAppWindow: View {
     private func requestSceneDestruction(isManual: Bool = false, session explicitSession: UISceneSession? = nil) {
         if isManual {
             didRequestManualClose = true
+        }
+        // Custom v19: manual close of a known guest window also goes
+        // through SwiftUI dismissal so no switcher card is left.
+        if isManual, explicitSession == nil, let appInfo {
+            dismissWindowBox.action?(appInfo.dataUUID)
         }
         guard let session = explicitSession ?? sceneDelegate.window?.windowScene?.session else { return }
         // Custom v18: native card still lingered after return-to-
@@ -554,5 +578,26 @@ struct NativeWindowMenuButton: UIViewRepresentable {
             UIMenu(options: .displayInline, children: [copyItem, jitItem, pipItem, keepAliveItem]),
             restartItem
         ])
+    }
+}
+
+
+/// Custom v19: box capturing SwiftUI's dismissWindow action (iOS 17+)
+/// so the iOS 16.1-available MultitaskAppWindow can close its own
+/// WindowGroup scene through SwiftUI.
+final class DismissWindowBox {
+    var action: ((String) -> Void)?
+}
+
+@available(iOS 17.0, *)
+private struct DismissWindowCaptureView: View {
+    @Environment(\.dismissWindow) private var dismissWindow
+    let box: DismissWindowBox
+    var body: some View {
+        Color.clear.onAppear {
+            box.action = { value in
+                dismissWindow(id: "appView", value: value)
+            }
+        }
     }
 }

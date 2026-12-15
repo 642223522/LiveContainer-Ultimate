@@ -9,6 +9,7 @@ import Foundation
 import SwiftUI
 import UIKit
 import CryptoKit
+import NaturalLanguage
 #if canImport(Translation)
 import Translation
 #endif
@@ -1683,7 +1684,7 @@ private struct LCTranslatableSection: View {
     @State private var translatedText: String? = nil
     @State private var showsTranslation = false
     @State private var isTranslating = false
-    @State private var translationFailed = false
+    @State private var translationError: String? = nil
 
     /// True when most letters are CJK — already Chinese, no translation
     /// button needed.
@@ -1725,7 +1726,7 @@ private struct LCTranslatableSection: View {
                     } else {
                         Button {
                             isTranslating = true
-                            translationFailed = false
+                            translationError = nil
                         } label: {
                             Label("翻译", systemImage: "translate")
                                 .font(.subheadline)
@@ -1736,8 +1737,8 @@ private struct LCTranslatableSection: View {
             Text(showsTranslation ? (translatedText ?? text) : text)
                 .font(.body)
                 .textSelection(.enabled)
-            if translationFailed {
-                Text("翻译失败，可能需要先在系统设置中下载语言包")
+            if let translationError {
+                Text(translationError)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -1745,13 +1746,13 @@ private struct LCTranslatableSection: View {
         .modifier(LCTranslationTaskModifier(
             isActive: isTranslating,
             text: text,
-            onResult: { result in
+            onResult: { result, errorMessage in
                 isTranslating = false
                 if let result {
                     translatedText = result
                     showsTranslation = true
                 } else {
-                    translationFailed = true
+                    translationError = errorMessage ?? "翻译失败，请重试"
                 }
             }
         ))
@@ -1761,7 +1762,7 @@ private struct LCTranslatableSection: View {
 private struct LCTranslationTaskModifier: ViewModifier {
     let isActive: Bool
     let text: String
-    let onResult: (String?) -> Void
+    let onResult: (String?, String?) -> Void
 
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
@@ -1777,31 +1778,111 @@ private struct LCTranslationTaskModifier: ViewModifier {
 private struct LCTranslationTaskModifier18: ViewModifier {
     let isActive: Bool
     let text: String
-    let onResult: (String?) -> Void
+    let onResult: (String?, String?) -> Void
     @State private var configuration: TranslationSession.Configuration? = nil
+    @State private var finishedAttempt = 0
 
     func body(content: Content) -> some View {
         content
             .onChange(of: isActive) { active in
                 if active {
-                    // Source language auto-detected; target Simplified Chinese.
-                    // First use may prompt to download the offline language pack.
+                    // Custom v19: detect the source language explicitly
+                    // instead of leaving it nil for the framework.
+                    var source: Locale.Language? = nil
+                    let recognizer = NLLanguageRecognizer()
+                    recognizer.processString(String(text.prefix(2000)))
+                    if let lang = recognizer.dominantLanguage {
+                        source = Locale.Language(identifier: lang.rawValue)
+                    }
                     configuration = TranslationSession.Configuration(
-                        source: nil,
+                        source: source,
                         target: Locale.Language(identifier: "zh-Hans")
                     )
+                } else {
+                    // Reset so the next tap is a fresh configuration
+                    // change and re-triggers the task.
+                    configuration = nil
                 }
             }
             .translationTask(configuration) { session in
-                guard isActive else { return }
-                do {
+                // Custom v19: do NOT guard on the captured isActive —
+                // the closure can capture the pre-tap value (false),
+                // making the task return silently and the spinner run
+                // forever (device finding). A non-nil configuration
+                // is the trigger.
+                guard configuration != nil else { return }
+                let attempt = finishedAttempt + 1
+                await translate(session: session, attempt: attempt)
+            }
+    }
+
+    private func finish(attempt: Int, result: String?, error: String?) async {
+        await MainActor.run {
+            guard finishedAttempt < attempt else { return }
+            finishedAttempt = attempt
+            onResult(result, error)
+        }
+    }
+
+    private func translate(session: TranslationSession, attempt: Int) async {
+        // Hard timeout: never leave the spinner running forever.
+        let timeout = Task {
+            try? await Task.sleep(nanoseconds: 25_000_000_000)
+            await finish(attempt: attempt, result: nil, error: "翻译超时，请重试")
+        }
+        defer { timeout.cancel() }
+        do {
+            // Custom v19: only call prepareTranslation() when the
+            // language pair still needs downloading. Calling it
+            // unconditionally can hang waiting on download-approval
+            // UI (anchored inside our detail sheet) even when every
+            // pack is already installed (device finding: all packs
+            // downloaded, spinner forever).
+            if let source = configuration?.source {
+                let status = await LanguageAvailability().status(
+                    from: source,
+                    to: Locale.Language(identifier: "zh-Hans")
+                )
+                switch status {
+                case .installed:
+                    break
+                case .supported:
                     try await session.prepareTranslation()
-                    let response = try await session.translate(text)
-                    await MainActor.run { onResult(response.targetText) }
-                } catch {
-                    await MainActor.run { onResult(nil) }
+                case .unsupported:
+                    await finish(attempt: attempt, result: nil, error: "该语言暂不支持离线翻译")
+                    return
+                @unknown default:
+                    break
                 }
             }
+            // Chunk by paragraph and batch-translate: one giant
+            // multi-paragraph string can stall/fail in a single
+            // translate() call.
+            let paragraphs = text.components(separatedBy: "\n")
+            let requests = paragraphs.enumerated().compactMap { index, para -> TranslationSession.Request? in
+                let trimmed = para.trimmingCharacters(in: .whitespaces)
+                guard !trimmed.isEmpty else { return nil }
+                return TranslationSession.Request(sourceText: para, clientIdentifier: String(index))
+            }
+            var translatedByIndex: [Int: String] = [:]
+            if requests.count == 1, let only = requests.first {
+                let response = try await session.translate(only.sourceText)
+                translatedByIndex[Int(only.clientIdentifier ?? "0") ?? 0] = response.targetText
+            } else if !requests.isEmpty {
+                let responses = try await session.translations(from: requests)
+                for response in responses {
+                    if let id = response.clientIdentifier, let index = Int(id) {
+                        translatedByIndex[index] = response.targetText
+                    }
+                }
+            }
+            let joined = paragraphs.enumerated().map { index, para in
+                translatedByIndex[index] ?? para
+            }.joined(separator: "\n")
+            await finish(attempt: attempt, result: joined, error: nil)
+        } catch {
+            await finish(attempt: attempt, result: nil, error: "翻译失败：\(error.localizedDescription)")
+        }
     }
 }
 #endif
