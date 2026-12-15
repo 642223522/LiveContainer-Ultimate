@@ -9,6 +9,9 @@ import Foundation
 import SwiftUI
 import UIKit
 import CryptoKit
+#if canImport(Translation)
+import Translation
+#endif
 
 struct AltStoreSourceAppVersion: Identifiable, Hashable {
     let id = UUID()
@@ -27,6 +30,9 @@ struct AltStoreSourceApp: Identifiable, Hashable {
     let developerName: String?
     let subtitle: String?
     let description: String?
+    /// Custom v12: latest version's changelog, kept separate from the
+    /// app description so the detail page can show both.
+    var versionDescription: String? = nil
     let iconURL: URL?
     let tintColor: Color?
     let screenshots: [URL]
@@ -531,7 +537,8 @@ enum AltStoreSourceLoader {
             bundleIdentifier: bundleIdentifier,
             developerName: response.developerName,
             subtitle: response.subtitle,
-            description: response.localizedDescription ?? response.versionDescription,
+            description: response.localizedDescription,
+            versionDescription: response.versionDescription ?? latest?.localizedDescription,
             iconURL: url(for: response.iconURL, baseURL: baseURL),
             tintColor: color(from: response.tintColor ?? fallbackTint),
             screenshots: (response.screenshotURLs ?? []).compactMap { url(for: $0, baseURL: baseURL) },
@@ -1278,6 +1285,7 @@ private struct LCSourceAppBanner: View {
     let app: AltStoreSourceApp
     let source: AltStoreSource
     let installAction: (AltStoreSourceApp) -> Void
+    @State private var showsDetail = false
     
     @AppStorage("dynamicColors") private var dynamicColors = true
     @Environment(\.colorScheme) var colorScheme
@@ -1376,6 +1384,11 @@ private struct LCSourceAppBanner: View {
             RoundedRectangle(cornerSize: CGSize(width: 22, height: 22))
                 .fill(backgroundColor)
         }
+        .contentShape(RoundedRectangle(cornerRadius: 22))
+        .onTapGesture { showsDetail = true }
+        .sheet(isPresented: $showsDetail) {
+            LCSourceAppDetailView(app: app, source: source, installAction: installAction)
+        }
     }
 }
 
@@ -1407,3 +1420,214 @@ private struct SourceIconView: View {
             .scaledToFill()
     }
 }
+
+// MARK: - Custom v12: app detail page + offline source translation
+
+private struct LCSourceAppDetailView: View {
+    let app: AltStoreSourceApp
+    let source: AltStoreSource
+    let installAction: (AltStoreSourceApp) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    HStack(alignment: .center, spacing: 14) {
+                        SourceIconView(url: app.iconURL)
+                            .frame(width: 72, height: 72)
+                            .clipShape(RoundedRectangle(cornerRadius: 16))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(app.name)
+                                .font(.title3.bold())
+                            if let developer = app.developerName, !developer.isEmpty {
+                                Text(developer)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(metadataText)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button {
+                            dismiss()
+                            installAction(app)
+                        } label: {
+                            Text(app.githubRepo != nil ? "获取".loc : "lc.common.install".loc)
+                                .bold()
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 8)
+                                .background(Capsule().fill(Color.accentColor.opacity(0.15)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if !app.screenshots.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 12) {
+                                ForEach(app.screenshots, id: \.self) { url in
+                                    AsyncImage(url: url) { phase in
+                                        if let image = phase.image {
+                                            image.resizable().scaledToFit()
+                                        } else {
+                                            RoundedRectangle(cornerRadius: 12)
+                                                .fill(Color(uiColor: UIColor.secondarySystemBackground))
+                                        }
+                                    }
+                                    .frame(height: 320)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                                }
+                            }
+                        }
+                    }
+
+                    if let subtitle = app.subtitle, !subtitle.isEmpty {
+                        LCTranslatableSection(title: "简介", text: subtitle)
+                    }
+                    if let description = app.description, !description.isEmpty {
+                        LCTranslatableSection(title: "说明", text: description)
+                    }
+                    if let changelog = app.versionDescription, !changelog.isEmpty {
+                        LCTranslatableSection(title: "更新日志", text: changelog)
+                    }
+                    if app.description == nil && app.versionDescription == nil && app.subtitle == nil {
+                        Text("该源未提供说明")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle(app.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("lc.common.close".loc) { dismiss() }
+                }
+            }
+        }
+    }
+
+    private var metadataText: String {
+        guard let latest = app.latestVersion else { return app.bundleIdentifier }
+        var parts = [latest.version]
+        if let date = latest.releaseDate {
+            parts.append(date.formatted(date: .abbreviated, time: .omitted))
+        }
+        if let size = latest.size, size > 0 {
+            parts.append(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// Text section with system offline translation (Translation framework,
+/// on-device language packs only — no network translation service) and an
+/// original/translation toggle.
+private struct LCTranslatableSection: View {
+    let title: String
+    let text: String
+    @State private var translatedText: String? = nil
+    @State private var showsTranslation = false
+    @State private var isTranslating = false
+    @State private var translationFailed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(title)
+                    .font(.headline)
+                Spacer()
+                if #available(iOS 17.4, *) {
+                    if isTranslating {
+                        ProgressView()
+                    } else if translatedText != nil {
+                        Picker("", selection: $showsTranslation) {
+                            Text("原文").tag(false)
+                            Text("译文").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 130)
+                    } else {
+                        Button {
+                            isTranslating = true
+                            translationFailed = false
+                        } label: {
+                            Label("翻译", systemImage: "translate")
+                                .font(.subheadline)
+                        }
+                    }
+                }
+            }
+            Text(showsTranslation ? (translatedText ?? text) : text)
+                .font(.body)
+                .textSelection(.enabled)
+            if translationFailed {
+                Text("翻译失败，可能需要先在系统设置中下载语言包")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .modifier(LCTranslationTaskModifier(
+            isActive: isTranslating,
+            text: text,
+            onResult: { result in
+                isTranslating = false
+                if let result {
+                    translatedText = result
+                    showsTranslation = true
+                } else {
+                    translationFailed = true
+                }
+            }
+        ))
+    }
+}
+
+private struct LCTranslationTaskModifier: ViewModifier {
+    let isActive: Bool
+    let text: String
+    let onResult: (String?) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 17.4, *) {
+            content.modifier(LCTranslationTaskModifier174(isActive: isActive, text: text, onResult: onResult))
+        } else {
+            content
+        }
+    }
+}
+
+#if canImport(Translation)
+@available(iOS 17.4, *)
+private struct LCTranslationTaskModifier174: ViewModifier {
+    let isActive: Bool
+    let text: String
+    let onResult: (String?) -> Void
+    @State private var configuration: TranslationSession.Configuration? = nil
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: isActive) { active in
+                if active {
+                    // Source language auto-detected; target Simplified Chinese.
+                    // First use may prompt to download the offline language pack.
+                    configuration = TranslationSession.Configuration(
+                        source: nil,
+                        target: Locale.Language(identifier: "zh-Hans")
+                    )
+                }
+            }
+            .translationTask(configuration) { session in
+                guard isActive else { return }
+                do {
+                    try await session.prepareTranslation()
+                    let response = try await session.translate(text)
+                    await MainActor.run { onResult(response.targetText) }
+                } catch {
+                    await MainActor.run { onResult(nil) }
+                }
+            }
+    }
+}
+#endif

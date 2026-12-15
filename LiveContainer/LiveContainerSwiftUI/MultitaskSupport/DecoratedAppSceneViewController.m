@@ -15,6 +15,10 @@
 @property(nonatomic) CGRect originalFrame;
 @property(nonatomic) UIBarButtonItem *maximizeButton;
 @property(nonatomic) bool isAppTerminationRequested;
+// Custom v12: Gnoix-style title bar (icon + status dot + name + scale%).
+@property(nonatomic) NSString* bundleId;
+@property(nonatomic) UILabel* titleLabel;
+@property(nonatomic) UIView* statusDotView;
 @end
 
 @implementation DecoratedAppSceneViewController
@@ -25,6 +29,7 @@
     [rootVC addChildViewController:self];
     
     _dataUUID = dataUUID;
+    _bundleId = bundleId;
     _scaleRatio = 1.0;
     _isMaximized = [NSUserDefaults.lcUserDefaults boolForKey:@"LCLaunchMultitaskMaximized"];
     _appSceneVC = [[AppSceneViewController alloc] initWithBundleId:bundleId dataUUID:dataUUID delegate:self];
@@ -33,33 +38,13 @@
     
     [MultitaskDockManager.shared addRunningApp:windowName appUUID:dataUUID view:self.view];
     
-    NSArray *menuItems = @[
-        [UIAction actionWithTitle:@"lc.multitask.copyPid".loc image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil handler:^(UIAction * _Nonnull action) {
-            UIPasteboard.generalPasteboard.string = @(self.appSceneVC.pid).stringValue;
-        }],
-        [UIAction actionWithTitle:@"lc.multitask.enablePip".loc image:[UIImage systemImageNamed:@"pip.enter"] identifier:nil handler:^(UIAction * _Nonnull action) {
-            if ([PiPManager.shared isPiPWithVC:self.appSceneVC]) {
-                [PiPManager.shared stopPiP];
-            } else {
-                [PiPManager.shared startPiPWithVC:self.appSceneVC];
-            }
-        }],
-        [UICustomViewMenuElement elementWithViewProvider:^UIView *(UICustomViewMenuElement *element) {
-            return [self scaleSliderViewWithTitle:@"lc.multitask.scale".loc min:0.5 max:2.0 value:self.scaleRatio stepInterval:0.01];
-        }]
-    ];
-    
-
+    // Custom v12: window menu is built deferred (fresh PID/state on open)
+    // and exposed via a visible menu button, not only the title long-press.
     __weak typeof(self) weakSelf = self;
     [self.navigationItem setTitleMenuProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions){
-        if(!weakSelf.appSceneVC.isAppRunning) {
-            return [UIMenu menuWithTitle:NSLocalizedString(@"lc.multitaskAppWindow.appTerminated", nil) children:@[]];
-        } else {
-            NSString *pidText = [NSString stringWithFormat:@"PID: %d", weakSelf.pid];
-            return [UIMenu menuWithTitle:pidText children:menuItems];
-        }
+        return [weakSelf buildWindowMenu];
     }];
-    
+
     // Custom: visible PiP button in the title bar (was only in title menu).
     // PiP is manual only (v10: v9 auto-PiP removed).
     UIImage *pipImage = [UIImage systemImageNamed:@"pip.enter"];
@@ -87,7 +72,16 @@
     UIBarButtonItem *closeButton = [[UIBarButtonItem alloc] initWithImage:closeImage style:UIBarButtonItemStylePlain target:self action:@selector(closeWindow)];
     closeButton.tintColor = [UIColor systemRedColor];
     
-    NSArray *barButtonItems = @[closeButton, self.maximizeButton, minimizeButton, pipButton];
+    // Custom v12: visible menu button (Gnoix title bar: menu/PiP/min/max/close).
+    UIImage *menuImage = [UIImage systemImageNamed:@"ellipsis.circle"];
+    menuImage = [menuImage imageWithConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium]];
+    UIBarButtonItem *menuButton = [[UIBarButtonItem alloc] initWithImage:menuImage style:UIBarButtonItemStylePlain target:nil action:nil];
+    menuButton.menu = [self buildWindowMenu];
+    // Rebuild on each presentation so PID/toggle states are current.
+    menuButton.primaryAction = nil;
+    [menuButton setMenu:[self buildWindowMenu]];
+
+    NSArray *barButtonItems = @[closeButton, self.maximizeButton, minimizeButton, pipButton, menuButton];
     if([NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"]) {
         // resize handle overlaps the close button, so put the buttons on the left
         self.navigationItem.leftBarButtonItems = barButtonItems;
@@ -98,6 +92,22 @@
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self adjustNavigationBarButtonSpacingWithNegativeSpacing:-8.0 rightMargin:-4.0];
     });
+
+    // Custom v12: icon + green status dot + name (+ scale %) title view.
+    [self setupTitleView];
+    // Custom v12: double-tap title bar toggles maximize (Gnoix behaviour;
+    // guest area untouched to avoid conflicts with guest gestures).
+    UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(maximizeWindow)];
+    doubleTap.numberOfTapsRequired = 2;
+    [self.navigationBar addGestureRecognizer:doubleTap];
+    // Custom v12: running registry (virtual mode); pid filled in on init.
+    [LCRunningGuestRegistry.shared registerGuestWithDataUUID:dataUUID pid:0];
+    // Custom v12: restore frame handed off by an explicit restart.
+    CGRect savedFrame = [LCWindowMenuFacade consumeWindowFrameWithDataUUID:dataUUID];
+    if (!CGRectIsEmpty(savedFrame) && !_isMaximized) {
+        self.view.frame = savedFrame;
+        [self updateOriginalFrame];
+    }
 
     return self;
 }
@@ -186,6 +196,185 @@
 }
 
 
+
+// Custom v12: Gnoix-style title view — app icon, green status dot,
+// name and current scale percentage.
+- (void)setupTitleView {
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.axis = UILayoutConstraintAxisHorizontal;
+    stack.alignment = UIStackViewAlignmentCenter;
+    stack.spacing = 6;
+
+    UIImage *icon = [LCWindowMenuFacade iconForBundlePath:self.bundleId];
+    if (icon) {
+        UIImageView *iconView = [[UIImageView alloc] initWithImage:icon];
+        iconView.contentMode = UIViewContentModeScaleAspectFill;
+        iconView.clipsToBounds = YES;
+        iconView.layer.cornerRadius = 6;
+        [iconView.widthAnchor constraintEqualToConstant:26].active = YES;
+        [iconView.heightAnchor constraintEqualToConstant:26].active = YES;
+        [stack addArrangedSubview:iconView];
+    }
+
+    self.statusDotView = [[UIView alloc] init];
+    self.statusDotView.backgroundColor = UIColor.systemGreenColor;
+    self.statusDotView.layer.cornerRadius = 4;
+    [self.statusDotView.widthAnchor constraintEqualToConstant:8].active = YES;
+    [self.statusDotView.heightAnchor constraintEqualToConstant:8].active = YES;
+    [stack addArrangedSubview:self.statusDotView];
+
+    self.titleLabel = [[UILabel alloc] init];
+    self.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [stack addArrangedSubview:self.titleLabel];
+    [self updateTitleLabel];
+
+    self.navigationItem.titleView = stack;
+}
+
+- (void)updateTitleLabel {
+    if (self.scaleRatio != 1.0) {
+        self.titleLabel.text = [NSString stringWithFormat:@"%@ · %d%%", self.title, (int)lround(self.scaleRatio * 100)];
+    } else {
+        self.titleLabel.text = self.title;
+    }
+}
+
+// Custom v12: full window menu, built deferred so PID and toggle states
+// are computed fresh every time it opens.
+- (UIMenu *)buildWindowMenu {
+    __weak typeof(self) weakSelf = self;
+    UIDeferredMenuElement *deferred = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
+        completion([weakSelf windowMenuItems]);
+    }];
+    NSString *pidText = weakSelf.appSceneVC.isAppRunning
+        ? [NSString stringWithFormat:@"PID: %d", weakSelf.appSceneVC.pid]
+        : NSLocalizedString(@"lc.multitaskAppWindow.appTerminated", nil);
+    return [UIMenu menuWithTitle:pidText children:@[deferred]];
+}
+
+- (NSArray<UIMenuElement *> *)windowMenuItems {
+    __weak typeof(self) weakSelf = self;
+    BOOL running = self.appSceneVC.isAppRunning;
+    NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
+
+    NSString *copyTitle = [NSString stringWithFormat:@"%@ (%d)", @"lc.multitask.copyPid".loc, self.appSceneVC.pid];
+    UIAction *copyPid = [UIAction actionWithTitle:copyTitle image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil handler:^(UIAction *action) {
+        UIPasteboard.generalPasteboard.string = @(weakSelf.appSceneVC.pid).stringValue;
+    }];
+    copyPid.attributes = running ? 0 : UIMenuElementAttributesDisabled;
+    [items addObject:copyPid];
+
+    UIAction *jit = [UIAction actionWithTitle:@"StikDebug JIT" image:[UIImage systemImageNamed:@"bolt.fill"] identifier:nil handler:^(UIAction *action) {
+        [LCWindowMenuFacade openJITWithPid:weakSelf.appSceneVC.pid];
+    }];
+    jit.attributes = running ? 0 : UIMenuElementAttributesDisabled;
+    [items addObject:jit];
+
+    BOOL pipActive = [PiPManager.shared isPiPWithVC:self.appSceneVC];
+    UIAction *pip = [UIAction actionWithTitle:@"lc.multitask.enablePip".loc image:[UIImage systemImageNamed:@"pip.enter"] identifier:nil handler:^(UIAction *action) {
+        [weakSelf togglePiP];
+    }];
+    pip.state = pipActive ? UIMenuElementStateOn : UIMenuElementStateOff;
+    pip.attributes = running ? 0 : UIMenuElementAttributesDisabled;
+    [items addObject:pip];
+
+    // Per-window keep-alive: reference-counted in the manager, never
+    // fights the global toggle or auto-restart.
+    BOOL keepAliveOn = [LCWindowMenuFacade isWindowKeepAlive:self.dataUUID];
+    UIAction *keepAlive = [UIAction actionWithTitle:@"后台保活运行" image:[UIImage systemImageNamed:@"heart.fill"] identifier:nil handler:^(UIAction *action) {
+        [LCWindowMenuFacade setWindowKeepAlive:!keepAliveOn windowId:weakSelf.dataUUID];
+    }];
+    keepAlive.state = keepAliveOn ? UIMenuElementStateOn : UIMenuElementStateOff;
+    [items addObject:keepAlive];
+
+    // Discrete scale steps plus the existing fine slider.
+    NSMutableArray<UIMenuElement *> *scaleItems = [NSMutableArray array];
+    for (NSNumber *step in @[@0.5, @0.75, @1.0, @1.25, @1.5, @2.0]) {
+        CGFloat value = step.doubleValue;
+        UIAction *scaleAction = [UIAction actionWithTitle:[NSString stringWithFormat:@"%d%%", (int)lround(value * 100)] image:nil identifier:nil handler:^(UIAction *action) {
+            [weakSelf applyScale:value];
+        }];
+        scaleAction.state = fabs(weakSelf.scaleRatio - value) < 0.01 ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [scaleItems addObject:scaleAction];
+    }
+    [scaleItems addObject:[UICustomViewMenuElement elementWithViewProvider:^UIView *(UICustomViewMenuElement *element) {
+        return [weakSelf scaleSliderViewWithTitle:@"lc.multitask.scale".loc min:0.5 max:2.0 value:weakSelf.scaleRatio stepInterval:0.01];
+    }]];
+    [items addObject:[UIMenu menuWithTitle:@"lc.multitask.scale".loc image:[UIImage systemImageNamed:@"arrow.up.left.and.arrow.down.right"] identifier:nil options:0 children:scaleItems]];
+
+    UIAction *swap = [UIAction actionWithTitle:@"切换横竖屏比例" image:[UIImage systemImageNamed:@"rectangle.2.swap"] identifier:nil handler:^(UIAction *action) {
+        [weakSelf swapWindowOrientation];
+    }];
+    swap.attributes = self.isMaximized ? UIMenuElementAttributesDisabled : 0;
+    [items addObject:swap];
+
+    UIAction *restart = [UIAction actionWithTitle:@"重启进程" image:[UIImage systemImageNamed:@"arrow.clockwise"] identifier:nil handler:^(UIAction *action) {
+        [weakSelf restartGuest];
+    }];
+    restart.attributes = running ? 0 : UIMenuElementAttributesDisabled;
+    [items addObject:restart];
+
+    return items;
+}
+
+- (void)applyScale:(CGFloat)value {
+    self.scaleRatio = value;
+    self.appSceneVC.scaleRatio = value;
+    if (self.appSceneVC.usesHostingControllerAPI) {
+        self.appSceneVC.contentView.transform = CGAffineTransformMakeScale(value, value);
+    } else {
+        self.appSceneVC.contentView.layer.sublayerTransform = CATransform3DMakeScale(value, value, 1.0);
+    }
+    [self updateTitleLabel];
+    __weak typeof(self) weakSelf = self;
+    [self.appSceneVC updateFrameWithSettingsBlock:^(UIMutableApplicationSceneSettings *settings) {
+        if (weakSelf.isMaximized) {
+            [weakSelf updateMaximizedSafeAreaWithSettings:settings];
+        } else {
+            settings.peripheryInsets = UIEdgeInsetsZero;
+            settings.safeAreaInsetsPortrait = UIEdgeInsetsZero;
+        }
+    }];
+}
+
+// Custom v12: windowed-mode orientation swap (width/height exchange,
+// clamped to the host window). Maximized host rotation is out of scope.
+- (void)swapWindowOrientation {
+    if (self.isMaximized) return;
+    CGRect frame = self.view.frame;
+    CGPoint center = self.view.center;
+    CGSize swapped = CGSizeMake(frame.size.height, frame.size.width);
+    CGRect bounds = UIEdgeInsetsInsetRect(self.view.window.bounds, self.view.window.safeAreaInsets);
+    swapped.width = MIN(swapped.width, bounds.size.width);
+    swapped.height = MIN(swapped.height, bounds.size.height);
+    CGRect newFrame = CGRectMake(center.x - swapped.width / 2, center.y - swapped.height / 2, swapped.width, swapped.height);
+    newFrame.origin.x = MAX(bounds.origin.x, MIN(newFrame.origin.x, CGRectGetMaxX(bounds) - newFrame.size.width));
+    newFrame.origin.y = MAX(bounds.origin.y, MIN(newFrame.origin.y, CGRectGetMaxY(bounds) - newFrame.size.height));
+    [UIView animateWithDuration:0.3 animations:^{
+        self.view.frame = newFrame;
+        [self.view layoutIfNeeded];
+    }];
+    [self updateOriginalFrame];
+    __weak typeof(self) weakSelf = self;
+    [self.appSceneVC updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
+        [weakSelf updateWindowedFrameWithSettings:settings];
+    }];
+}
+
+// Custom v12: explicit restart — save frame, terminate as manual close
+// (so auto-restart does not also fire), relaunch via the facade which
+// waits for the old pid to die. No double-launch, no toggle interference.
+- (void)restartGuest {
+    if (!self.appSceneVC.isAppRunning) return;
+    [LCWindowMenuFacade saveWindowFrame:self.view.frame dataUUID:self.dataUUID];
+    int32_t pid = self.appSceneVC.pid;
+    NSString *bundleId = self.bundleId;
+    NSString *dataUUID = self.dataUUID;
+    [self closeWindow];
+    [LCWindowMenuFacade restartGuestWithBundleId:bundleId dataUUID:dataUUID pid:pid];
+}
+
 // Stolen from UIKitester
 - (UIView *)scaleSliderViewWithTitle:(NSString *)title min:(CGFloat)minValue max:(CGFloat)maxValue value:(CGFloat)initialValue stepInterval:(CGFloat)step {
     UIView *containerView = [[UIView alloc] init];
@@ -228,23 +417,7 @@
 }
 
 - (void)scaleSliderChanged:(_UIPrototypingMenuSlider *)slider {
-    self.scaleRatio = slider.value;
-    self.appSceneVC.scaleRatio = _scaleRatio;
-    if(self.appSceneVC.usesHostingControllerAPI) {
-        self.appSceneVC.contentView.transform = CGAffineTransformMakeScale(_scaleRatio, _scaleRatio);
-    } else {
-        self.appSceneVC.contentView.layer.sublayerTransform = CATransform3DMakeScale(_scaleRatio, _scaleRatio, 1.0);
-    }
-    __weak typeof(self) weakSelf = self;
-    [self.appSceneVC updateFrameWithSettingsBlock:^(UIMutableApplicationSceneSettings *settings) {
-        if(weakSelf.isMaximized) {
-            [weakSelf updateMaximizedSafeAreaWithSettings:settings];
-        } else {
-            // it seems some apps don't honor these settings so we don't cover the top of the app
-            settings.peripheryInsets = UIEdgeInsetsZero;
-            settings.safeAreaInsetsPortrait = UIEdgeInsetsZero;
-        }
-    }];
+    [self applyScale:slider.value];
 }
 
 // Custom: title-bar PiP toggle.
@@ -355,6 +528,11 @@
             || [sharedDefaults boolForKey:@"LCCrashAutoReconnectEnabled"]);
     BOOL skipTerminationScreen = [sharedDefaults boolForKey:@"LCSkipTerminatedScreen"] || autoRestartOn;
     BOOL isManual = _isAppTerminationRequested;
+    // Custom v12: guest really exited — drop running dot and any
+    // per-window keep-alive request held by this window.
+    [LCRunningGuestRegistry.shared unregisterGuestWithDataUUID:self.dataUUID];
+    [LCWindowMenuFacade setWindowKeepAlive:NO windowId:self.dataUUID];
+    self.statusDotView.backgroundColor = UIColor.systemGrayColor;
     if(isManual || skipTerminationScreen) {
         
         MultitaskDockManager *dock = [MultitaskDockManager shared];
@@ -393,6 +571,8 @@
             [self presentViewController:alert animated:YES completion:nil];
         } else {
             self.pid = vc.pid;
+            [LCRunningGuestRegistry.shared registerGuestWithDataUUID:self.dataUUID pid:vc.pid];
+            self.statusDotView.backgroundColor = UIColor.systemGreenColor;
             [self updateOriginalFrame];
             if (self.pidAvailableHandler) {
                 self.pidAvailableHandler(@(self.pid), nil);

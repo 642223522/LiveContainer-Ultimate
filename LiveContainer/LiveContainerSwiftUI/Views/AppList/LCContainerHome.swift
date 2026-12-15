@@ -137,6 +137,11 @@ final class LCAppSizeCache: ObservableObject {
 
 struct LCAppGridCell: View {
     @ObservedObject var model: LCAppModel
+    @ObservedObject private var runningRegistry = LCRunningGuestRegistry.shared
+    // Custom v12: alive in either multitask mode, not just launching.
+    private var isRunning: Bool {
+        model.isAppRunning || runningRegistry.isRunning(dataUUIDs: model.uiContainers.map(\.folderName))
+    }
     @AppStorage("darkModeIcon", store: LCUtils.appGroupUserDefault) private var darkModeIcon = false
 
     var body: some View {
@@ -159,7 +164,7 @@ struct LCAppGridCell: View {
                                 .foregroundStyle(.secondary)
                         )
                 }
-                if model.isAppRunning {
+                if isRunning {
                     RoundedRectangle(cornerRadius: 14)
                         .stroke(Color.green, lineWidth: 2)
                         .frame(width: 62, height: 62)
@@ -172,7 +177,7 @@ struct LCAppGridCell: View {
                 }
             }
             HStack(spacing: 3) {
-                if model.isAppRunning {
+                if isRunning {
                     Circle().fill(Color.green).frame(width: 6, height: 6)
                 }
                 Text(model.displayName)
@@ -189,6 +194,10 @@ struct LCAppGridCell: View {
 
 struct LCAppListCard: View {
     @ObservedObject var model: LCAppModel
+    @ObservedObject private var runningRegistry = LCRunningGuestRegistry.shared
+    private var isRunning: Bool {
+        model.isAppRunning || runningRegistry.isRunning(dataUUIDs: model.uiContainers.map(\.folderName))
+    }
     @ObservedObject private var sizeCache = LCAppSizeCache.shared
     @AppStorage("darkModeIcon", store: LCUtils.appGroupUserDefault) private var darkModeIcon = false
     let onLaunch: () -> Void
@@ -207,7 +216,7 @@ struct LCAppListCard: View {
                         .fill(Color(uiColor: UIColor.secondarySystemBackground))
                         .frame(width: 54, height: 54)
                 }
-                if model.isAppRunning {
+                if isRunning {
                     RoundedRectangle(cornerRadius: 12)
                         .stroke(Color.green, lineWidth: 2)
                         .frame(width: 54, height: 54)
@@ -221,13 +230,13 @@ struct LCAppListCard: View {
             }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
-                    if model.isAppRunning {
+                    if isRunning {
                         Circle().fill(Color.green).frame(width: 7, height: 7)
                     }
                     Text(model.displayName)
                         .font(.system(size: 16, weight: .semibold))
                         .lineLimit(1)
-                    if model.isAppRunning {
+                    if isRunning {
                         Text("运行中".loc)
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.green)

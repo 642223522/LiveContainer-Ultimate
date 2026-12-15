@@ -149,6 +149,8 @@ struct MultitaskAppWindow: View {
                     DispatchQueue.main.async {
                         if error == nil {
                             self.pid = Int(pid)
+                            // Custom v12: running registry (native mode).
+                            LCRunningGuestRegistry.shared.registerGuest(dataUUID: appInfo.dataUUID, pid: pid)
                         } else {
                             self.errorMessage = error?.localizedDescription
                         }
@@ -161,6 +163,14 @@ struct MultitaskAppWindow: View {
             }
             .ignoresSafeArea(.all, edges: .all)
             .navigationTitle(Text("\(appInfo.displayName) - \(String(pid))"))
+            .onChange(of: show) { newValue in
+                if !newValue {
+                    LCRunningGuestRegistry.shared.unregisterGuest(dataUUID: appInfo.dataUUID)
+                }
+            }
+            .onDisappear {
+                LCRunningGuestRegistry.shared.unregisterGuest(dataUUID: appInfo.dataUUID)
+            }
             .onReceive(pub) { out in
                 if let scene1 = sceneDelegate.window?.windowScene, let scene2 = out.object as? UIWindowScene, scene1 == scene2 {
                     show = false
@@ -308,6 +318,27 @@ class MultitaskRelaunchManager: NSObject {
         pendingLock.unlock()
     }
     
+    /// Custom v12: explicit user-requested restart from the window menu.
+    /// Bypasses auto-restart toggles and manual-close gating; waits for the
+    /// old process to die before relaunching so containers never collide.
+    static func restartGuestExplicitly(bundleId: String, dataUUID: String, pid: Int32) {
+        Task {
+            if pid > 0 {
+                for _ in 0..<50 {
+                    if getpgid(pid) <= 0 { break }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+            }
+            LCRunningGuestRegistry.shared.unregisterGuest(dataUUID: dataUUID)
+            guard let appModel = await MainActor.run(body: { lookupAppModel(bundleId: bundleId) }) else { return }
+            do {
+                try await appModel.runApp(multitask: true, containerFolderName: dataUUID)
+            } catch {
+                print("Failed to restart \(bundleId): \(error)")
+            }
+        }
+    }
+
     private static func relaunchApp(bundleId: String, dataUUID: String) async {
         guard let appModel = await MainActor.run(body: { lookupAppModel(bundleId: bundleId) }),
               appModel.appInfo.lastLaunched.distance(to: .now) > 2

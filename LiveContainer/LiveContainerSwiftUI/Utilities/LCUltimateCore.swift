@@ -1590,6 +1590,25 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
     static let defaultsKey = "LCBackgroundKeepAliveEnabled"
     // Custom: timed auto-off (minutes in background; 0 = never).
     static let autoOffMinutesKey = "LCBackgroundKeepAliveAutoOffMinutes"
+    // Custom v12: per-window keep-alive requests (window menu toggle).
+    // Reference-counted: playback runs while the global toggle OR any
+    // window request is on. Ids are mirrored to defaults so the ObjC
+    // window menu can read state synchronously; cleared on launch since
+    // windows do not survive a host restart.
+    static let windowKeepAliveIdsKey = "LCWindowKeepAliveIds"
+    private var windowKeepAliveIds: Set<String> = []
+    var effectiveEnabled: Bool { isEnabled || !windowKeepAliveIds.isEmpty }
+
+    func setWindowKeepAlive(_ on: Bool, windowId: String) {
+        if on { windowKeepAliveIds.insert(windowId) } else { windowKeepAliveIds.remove(windowId) }
+        LCUtils.appGroupUserDefault.set(Array(windowKeepAliveIds), forKey: Self.windowKeepAliveIdsKey)
+        if effectiveEnabled {
+            isSuspendedByAutoOff = false
+            startPlayback()
+        } else {
+            stopPlayback(deactivateSessionIfAllowed: true)
+        }
+    }
 
     @Published private(set) var isEnabled: Bool
     @Published private(set) var isActive: Bool = false
@@ -1605,6 +1624,7 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
     private override init() {
         self.isEnabled = LCUtils.appGroupUserDefault.bool(forKey: Self.defaultsKey)
         self.autoOffMinutes = LCUtils.appGroupUserDefault.integer(forKey: Self.autoOffMinutesKey)
+        LCUtils.appGroupUserDefault.removeObject(forKey: Self.windowKeepAliveIdsKey)
         super.init()
         registerLifecycleObserversIfNeeded()
     }
@@ -1643,7 +1663,7 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
             let rawType = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue
             let type = rawType.flatMap(AVAudioSession.InterruptionType.init(rawValue:))
             Task { @MainActor in
-                guard let self, self.isEnabled else { return }
+                guard let self, self.effectiveEnabled else { return }
                 if type == .began {
                     self.isActive = false
                 } else if type == .ended {
@@ -1657,7 +1677,7 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.isEnabled else { return }
+                guard let self, self.effectiveEnabled else { return }
                 self.player = nil
                 self.isActive = false
                 self.startPlayback()
@@ -1673,7 +1693,7 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
             let rawReason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue
             let reason = rawReason.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
             Task { @MainActor in
-                guard let self, self.isEnabled else { return }
+                guard let self, self.effectiveEnabled else { return }
                 if reason == .oldDeviceUnavailable || reason == .newDeviceAvailable || reason == .categoryChange {
                     self.startPlayback()
                 }
@@ -1687,7 +1707,7 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
         guard watchdogTimer == nil else { return }
         let timer = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.isEnabled else { return }
+                guard let self, self.effectiveEnabled else { return }
                 // Custom: timed auto-off expiry suspends playback until the
                 // host next returns to foreground.
                 if let deadline = self.autoOffDeadline, Date.now >= deadline {
@@ -1716,7 +1736,7 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
         if saved != isEnabled {
             isEnabled = saved
         }
-        if saved {
+        if effectiveEnabled {
             startPlayback()
         } else {
             stopPlayback(deactivateSessionIfAllowed: false)
@@ -1733,7 +1753,11 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
         } else {
             autoOffDeadline = nil
             isSuspendedByAutoOff = false
-            stopPlayback(deactivateSessionIfAllowed: true)
+            // Custom v12: a per-window request keeps playback alive even
+            // when the global toggle goes off.
+            if !effectiveEnabled {
+                stopPlayback(deactivateSessionIfAllowed: true)
+            }
         }
     }
 
@@ -1753,7 +1777,7 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
     }
 
     func ensureActiveIfEnabled() {
-        guard isEnabled, !isSuspendedByAutoOff else { return }
+        guard effectiveEnabled, !isSuspendedByAutoOff else { return }
         if player?.isPlaying != true {
             startPlayback()
         } else if !isActive {
@@ -1762,7 +1786,7 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
     }
 
     private func handleDidEnterBackground() {
-        guard isEnabled else { return }
+        guard effectiveEnabled else { return }
         beginSafetyBackgroundTask()
         ensureActiveIfEnabled()
         // Custom: start the timed auto-off countdown on background entry.
@@ -1843,7 +1867,7 @@ final class LCBackgroundKeepAliveManager: NSObject, ObservableObject {
         } catch {
             isActive = false
         }
-        if isEnabled {
+        if effectiveEnabled {
             ensureWatchdog()
         }
     }
