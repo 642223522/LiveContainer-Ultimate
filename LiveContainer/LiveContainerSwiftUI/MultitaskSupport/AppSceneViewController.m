@@ -206,7 +206,16 @@
         
         // Now it's time to get the initial settings from decorated VC
         [self.delegate appSceneVCWillActivateScene:self];
-        [self addChildViewController:self.hostingController.sceneViewController];
+        // Custom v18: unparent first if a previous host still owns it.
+        UIViewController *sceneVC = self.hostingController.sceneViewController;
+        if (sceneVC.parentViewController && sceneVC.parentViewController != self) {
+            [sceneVC willMoveToParentViewController:nil];
+            [sceneVC.view removeFromSuperview];
+            [sceneVC removeFromParentViewController];
+        }
+        if (!sceneVC.parentViewController) {
+            [self addChildViewController:sceneVC];
+        }
         
         // For new API, let FBSSceneObserver send host scene events instead of NSExtensionContext
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;

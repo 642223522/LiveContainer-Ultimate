@@ -208,12 +208,20 @@ import UIKit
     /// host scene is available.
     @available(iOS 16.0, *)
     static func switchGuestToVirtualLive(displayName: String, bundleId: String, dataUUID: String, vc: AppSceneViewController, excludingScene: UIWindowScene?) -> Bool {
+        // Custom v18: host scene MUST be the scene owning
+        // windowHostingView (main tab scene). Picking any foreground
+        // scene could land on another native guest window; parenting
+        // the decorated window (view in main scene) under that
+        // scene's hosting controller crashed on return-to-virtual.
+        let hostingWindow = MultitaskDockManager.shared.windowHostingView.window
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .filter { $0 != excludingScene && $0.session.role == .windowApplication }
-        let hostScene = scenes.first(where: { $0.activationState == .foregroundActive })
+        let hostScene = scenes.first(where: { $0 == hostingWindow?.windowScene })
+            ?? scenes.first(where: { $0.activationState == .foregroundActive })
             ?? scenes.first(where: { $0.activationState == .foregroundInactive })
             ?? scenes.first
-        guard let hostScene, let rootVC = hostScene.keyWindow?.rootViewController else {
+        guard let hostScene, hostScene != excludingScene,
+              let rootVC = hostingWindow?.rootViewController ?? hostScene.keyWindow?.rootViewController else {
             return false
         }
         _ = DecoratedAppSceneViewController(windowName: displayName, bundleId: bundleId, dataUUID: dataUUID, rootVC: rootVC, existingSceneVC: vc)

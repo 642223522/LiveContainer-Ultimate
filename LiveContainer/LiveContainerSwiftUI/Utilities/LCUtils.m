@@ -67,7 +67,23 @@
             }
         }
         
-        UIViewController *rootVC = ((UIWindowScene *)UIApplication.sharedApplication.connectedScenes.anyObject).keyWindow.rootViewController;
+        // Custom v18: NEVER pick an arbitrary connected scene — with a
+        // native guest window alive (return-to-virtual leaves one
+        // around until destruction lands) anyObject could be the
+        // MultitaskAppWindow scene, and parenting the decorated
+        // window (whose view lives in the main scene's hosting view)
+        // under it crashed. Parent onto the hosting view's own scene.
+        UIViewController *rootVC = MultitaskDockManager.shared.windowHostingView.window.rootViewController;
+        if (!rootVC) {
+            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                if (![scene isKindOfClass:UIWindowScene.class]) continue;
+                UIWindowScene *windowScene = (UIWindowScene *)scene;
+                if (windowScene.activationState == UISceneActivationStateForegroundActive && windowScene.keyWindow.rootViewController) {
+                    rootVC = windowScene.keyWindow.rootViewController;
+                    break;
+                }
+            }
+        }
         DecoratedAppSceneViewController *launcherView = [[DecoratedAppSceneViewController alloc] initWindowName:displayName bundleId:bundleId dataUUID:dataUUID rootVC:rootVC];
         // Wire PID callback
         launcherView.pidAvailableHandler = completionHandler;

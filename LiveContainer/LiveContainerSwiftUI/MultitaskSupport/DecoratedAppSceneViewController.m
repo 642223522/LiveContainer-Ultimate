@@ -39,8 +39,30 @@
 - (instancetype)initWindowName:(NSString*)windowName bundleId:(NSString*)bundleId dataUUID:(NSString*)dataUUID rootVC:(UIViewController*)rootVC existingSceneVC:(AppSceneViewController*)existingSceneVC {
     self = [super initWithNibName:nil bundle:nil];
     self.view = [[UIStackView alloc] initWithFrame:self.view.frame];
-    [MultitaskDockManager.shared.windowHostingView addSubview:self.view];
-    [rootVC addChildViewController:self];
+    // Custom v18: parent MUST be the root VC of the scene that owns
+    // windowHostingView (main LCTabView scene). Callers derived rootVC
+    // from an arbitrary connected scene; with a native guest window
+    // alive (e.g. during/after return-to-virtual) that could be the
+    // MultitaskAppWindow hosting controller, and addChild then threw
+    // "child should have parent <LCTabView> but requested parent is
+    // <MultitaskAppWindow>" because self.view was already added under
+    // the main scene. Resolve the real host, addChild BEFORE the view
+    // enters the hierarchy.
+    UIView *hostingView = MultitaskDockManager.shared.windowHostingView;
+    UIViewController *hostRootVC = hostingView.window.rootViewController;
+    if (hostRootVC) {
+        rootVC = hostRootVC;
+    }
+    if (self.parentViewController && self.parentViewController != rootVC) {
+        [self willMoveToParentViewController:nil];
+        [self.view removeFromSuperview];
+        [self removeFromParentViewController];
+    }
+    if (!self.parentViewController) {
+        [rootVC addChildViewController:self];
+    }
+    [hostingView addSubview:self.view];
+    [self didMoveToParentViewController:rootVC];
     _rootVC = rootVC;
 
     _dataUUID = dataUUID;
@@ -162,7 +184,17 @@
 
 
 - (void)attachGuestView {
-    [self addChildViewController:_appSceneVC];
+    // Custom v18: guest VC may still be parented to the native
+    // window's hosting controller on return-to-virtual; unparent
+    // before re-adding or UIKit throws a parenting exception.
+    if (_appSceneVC.parentViewController && _appSceneVC.parentViewController != self) {
+        [_appSceneVC willMoveToParentViewController:nil];
+        [_appSceneVC.view removeFromSuperview];
+        [_appSceneVC removeFromParentViewController];
+    }
+    if (!_appSceneVC.parentViewController) {
+        [self addChildViewController:_appSceneVC];
+    }
     [self.view insertSubview:_appSceneVC.view atIndex:0];
     _appSceneVC.view.translatesAutoresizingMaskIntoConstraints = NO;
     [self updateVerticalConstraints];
@@ -180,9 +212,19 @@
     if (!self.view.superview) {
         [MultitaskDockManager.shared.windowHostingView addSubview:self.view];
     }
-    if (!self.parentViewController && self.rootVC) {
-        [self.rootVC addChildViewController:self];
-        [self didMoveToParentViewController:self.rootVC];
+    // Custom v18: re-parent onto the hosting view's scene root VC,
+    // unparenting from any stale parent first.
+    UIViewController *hostRootVC = MultitaskDockManager.shared.windowHostingView.window.rootViewController ?: self.rootVC;
+    if (self.parentViewController && self.parentViewController != hostRootVC) {
+        [self willMoveToParentViewController:nil];
+        [self.view removeFromSuperview];
+        [self removeFromParentViewController];
+        [MultitaskDockManager.shared.windowHostingView addSubview:self.view];
+    }
+    if (!self.parentViewController && hostRootVC) {
+        [hostRootVC addChildViewController:self];
+        [self didMoveToParentViewController:hostRootVC];
+        self.rootVC = hostRootVC;
     }
     [_appSceneVC prepareForRehostToNative:NO];
     [self attachGuestView];

@@ -334,7 +334,13 @@ struct MultitaskAppWindow: View {
         }
         isMigrating = true
         MultitaskWindowManager.appDict.removeValue(forKey: appInfo.dataUUID)
-        requestSceneDestruction(isManual: true, session: nativeSession)
+        // Custom v18: session was captured above BEFORE the guest VC
+        // was detached from this native window; destroy on the next
+        // runloop turn so rehosting into the decorated window has
+        // fully landed first.
+        DispatchQueue.main.async {
+            requestSceneDestruction(isManual: true, session: nativeSession)
+        }
     }
 
     private func restartNativeGuest(appInfo: MultitaskAppInfo) {
@@ -352,12 +358,28 @@ struct MultitaskAppWindow: View {
             didRequestManualClose = true
         }
         guard let session = explicitSession ?? sceneDelegate.window?.windowScene?.session else { return }
-        UIApplication.shared.requestSceneSessionDestruction(session, options: nil) { error in
-            // Custom v16: one retry — a failed destruction leaves a
-            // residual card in the app switcher.
-            print(error)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                UIApplication.shared.requestSceneSessionDestruction(session, options: nil) { _ in }
+        // Custom v18: native card still lingered after return-to-
+        // virtual on device. Destruction must be issued AFTER the
+        // guest VC is detached/rehosted (callers capture the session
+        // before detaching) and retried until the session is actually
+        // gone from connectedScenes — a single fire-and-forget request
+        // raced SwiftUI scene teardown and silently left the card.
+        Self.destroySceneSession(session, attempt: 0)
+    }
+
+    private static func destroySceneSession(_ session: UISceneSession, attempt: Int) {
+        let stillConnected = UIApplication.shared.connectedScenes.contains { $0.session == session }
+        guard stillConnected, attempt < 6 else { return }
+        let options = UIWindowSceneDestructionRequestOptions()
+        if #available(iOS 17.0, *) {
+            options.windowDismissalAnimation = .standard
+        }
+        UIApplication.shared.requestSceneSessionDestruction(session, options: options) { error in
+            if let error {
+                print("[LC] scene destruction attempt \(attempt) failed: \(error)")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                destroySceneSession(session, attempt: attempt + 1)
             }
         }
     }
