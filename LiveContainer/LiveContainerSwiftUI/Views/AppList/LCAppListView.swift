@@ -1772,6 +1772,9 @@ extension LCAppListView {
                     .fill(Color(uiColor: UIColor.secondarySystemBackground))
             )
 
+            // Custom v13: signing days remaining beside the search bar.
+            LCSigningDaysPill()
+
             NavigationLink {
                 LCLazyNavigationDestination {
                     LCSandboxSettingsView()

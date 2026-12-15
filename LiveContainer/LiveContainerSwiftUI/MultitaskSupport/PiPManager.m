@@ -29,7 +29,10 @@ static PiPManager* sharedInstance = nil;
 }
 
 - (DecoratedAppSceneViewController *)displayingDecoratedVC {
-    return (id)self.displayingVC.delegate;
+    // Custom v13: in native-window mode the delegate is not a decorated
+    // VC; messaging it as one would crash. Return nil there.
+    id delegate = self.displayingVC.delegate;
+    return [delegate isKindOfClass:[DecoratedAppSceneViewController class]] ? delegate : nil;
 }
 
 - (BOOL)isPiP {

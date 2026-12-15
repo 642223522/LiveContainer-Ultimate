@@ -45,14 +45,19 @@ struct MultitaskAppInfo {
 @available(iOS 16.1, *)
 struct AppSceneViewSwiftUI: UIViewControllerRepresentable {
     @Binding var show: Bool
+    /// Custom v13: when migrating back to a virtual window, scene
+    /// teardown must NOT terminate the guest.
+    @Binding var isMigrating: Bool
     let bundleId: String
     let dataUUID: String
     let initSize: CGSize
     let onAppInitialize: (Int32, Error?) -> Void
-    
+
     class Coordinator: NSObject, AppSceneViewControllerDelegate {
         let onExit: () -> Void
         let onAppInitialize: (Int32, Error?) -> Void
+        weak var sceneVC: AppSceneViewController?
+        var didPrepareAdoption = false
         init(onAppInitialize: @escaping (Int32, Error?) -> Void, onExit: @escaping () -> Void) {
             self.onAppInitialize = onAppInitialize
             self.onExit = onExit
@@ -106,12 +111,34 @@ struct AppSceneViewSwiftUI: UIViewControllerRepresentable {
     }
     
     func makeUIViewController(context: Context) -> UIViewController {
-        return AppSceneViewController(bundleId: bundleId, dataUUID: dataUUID, delegate: context.coordinator)
+        // Custom v13: adopt a guest migrated live from a virtual window
+        // (same AppSceneVC / LiveProcess request — no guest restart).
+        if let adopted = LCWindowMenuFacade.takeNativeAdoption(dataUUID: dataUUID) {
+            adopted.delegate = context.coordinator
+            context.coordinator.sceneVC = adopted
+            LCWindowMenuFacade.registerSceneVC(adopted, dataUUID: dataUUID)
+            DispatchQueue.main.async {
+                onAppInitialize(adopted.pid, nil)
+            }
+            return adopted
+        }
+        let vc = AppSceneViewController(bundleId: bundleId, dataUUID: dataUUID, delegate: context.coordinator)!
+        context.coordinator.sceneVC = vc
+        LCWindowMenuFacade.registerSceneVC(vc, dataUUID: dataUUID)
+        return vc
     }
-    
-    func updateUIViewController(_ vc: UIViewController, context _: Context) {
+
+    func updateUIViewController(_ vc: UIViewController, context: Context) {
         if let vc = vc as? AppSceneViewController {
-            if !show {
+            // Adoption finishing: once in the native window, re-wire the
+            // delegate (window moves can nil it) and scene settings.
+            if !context.coordinator.didPrepareAdoption, vc.view.window != nil, vc.pid > 0 {
+                context.coordinator.didPrepareAdoption = true
+                vc.delegate = context.coordinator
+                vc.prepareForWindowMigration(toNative: true)
+                context.coordinator.appSceneVCWillActivateScene(vc)
+            }
+            if !show && !isMigrating {
                 vc.terminate()
             }
         }
@@ -126,6 +153,10 @@ struct MultitaskAppWindow: View {
     @State var errorMessage: String? = nil
     @State private var hasScheduledAutoClose = false
     @State private var didRequestManualClose = false
+    /// Custom v13: migrating back to a virtual window — teardown of this
+    /// scene must not terminate/unregister the guest.
+    @State private var isMigrating = false
+    @State private var keepAliveOn = false
     @EnvironmentObject var sceneDelegate: SceneDelegate
     @Environment(\.openWindow) var openWindow
     @AppStorage("LCMultitaskMode", store: LCUtils.appGroupUserDefault) var multitaskMode: MultitaskMode = .virtualWindow
@@ -144,7 +175,7 @@ struct MultitaskAppWindow: View {
         let isVirtualWindowMode = multitaskMode == .virtualWindow
         if show, let appInfo {
             GeometryReader { geometry in
-                AppSceneViewSwiftUI(show: $show, bundleId: appInfo.bundleId, dataUUID: appInfo.dataUUID, initSize: geometry.size,
+                AppSceneViewSwiftUI(show: $show, isMigrating: $isMigrating, bundleId: appInfo.bundleId, dataUUID: appInfo.dataUUID, initSize: geometry.size,
                                     onAppInitialize: { pid, error in
                     DispatchQueue.main.async {
                         if error == nil {
@@ -163,13 +194,21 @@ struct MultitaskAppWindow: View {
             }
             .ignoresSafeArea(.all, edges: .all)
             .navigationTitle(Text("\(appInfo.displayName) - \(String(pid))"))
+            .overlay(alignment: .topTrailing) {
+                nativeWindowMenu(appInfo: appInfo)
+            }
+            .onAppear {
+                keepAliveOn = LCWindowMenuFacade.isWindowKeepAlive(appInfo.dataUUID)
+            }
             .onChange(of: show) { newValue in
-                if !newValue {
+                if !newValue && !isMigrating {
                     LCRunningGuestRegistry.shared.unregisterGuest(dataUUID: appInfo.dataUUID)
                 }
             }
             .onDisappear {
-                LCRunningGuestRegistry.shared.unregisterGuest(dataUUID: appInfo.dataUUID)
+                if !isMigrating {
+                    LCRunningGuestRegistry.shared.unregisterGuest(dataUUID: appInfo.dataUUID)
+                }
             }
             .onReceive(pub) { out in
                 if let scene1 = sceneDelegate.window?.windowScene, let scene2 = out.object as? UIWindowScene, scene1 == scene2 {
@@ -231,6 +270,90 @@ struct MultitaskAppWindow: View {
         }
     }
     
+    /// Custom v13: native-window menu, unified with the virtual window
+    /// menu. Includes 收回小窗 (live migration back to a virtual window —
+    /// the direction Gnoix doesn't offer).
+    @ViewBuilder
+    private func nativeWindowMenu(appInfo: MultitaskAppInfo) -> some View {
+        Menu {
+            Button {
+                migrateToVirtualWindow(appInfo: appInfo)
+            } label: {
+                Label("收回小窗（虚拟窗口）", systemImage: "rectangle.on.rectangle")
+            }
+            Divider()
+            Button {
+                UIPasteboard.general.string = String(pid)
+            } label: {
+                Label("复制 PID (\(pid))", systemImage: "doc.on.doc")
+            }
+            Button {
+                LCWindowMenuFacade.openJIT(pid: Int32(pid))
+            } label: {
+                Label("StikDebug JIT", systemImage: "bolt.fill")
+            }
+            Button {
+                if let vc = LCWindowMenuFacade.sceneVC(dataUUID: appInfo.dataUUID) {
+                    if PiPManager.shared!.isPiP(withVC: vc) {
+                        PiPManager.shared!.stopPiP()
+                    } else {
+                        PiPManager.shared!.startPiP(withVC: vc)
+                    }
+                }
+            } label: {
+                Label("系统画中画 (PiP)", systemImage: "pip.enter")
+            }
+            Button {
+                keepAliveOn.toggle()
+                LCWindowMenuFacade.setWindowKeepAlive(keepAliveOn, windowId: appInfo.dataUUID)
+            } label: {
+                Label(keepAliveOn ? "后台保活运行 ✓" : "后台保活运行", systemImage: "heart.fill")
+            }
+            Divider()
+            Button(role: .destructive) {
+                restartNativeGuest(appInfo: appInfo)
+            } label: {
+                Label("重启进程", systemImage: "arrow.clockwise")
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle.fill")
+                .font(.system(size: 26))
+                .foregroundStyle(.white, .black.opacity(0.45))
+                .padding(10)
+        }
+    }
+
+    /// Native → virtual live migration: stash the same AppSceneVC, let
+    /// the decorated window adopt it, then destroy this scene WITHOUT
+    /// terminating the guest.
+    private func migrateToVirtualWindow(appInfo: MultitaskAppInfo) {
+        guard let vc = LCWindowMenuFacade.sceneVC(dataUUID: appInfo.dataUUID), vc.isAppRunning else { return }
+        isMigrating = true
+        if PiPManager.shared!.isPiP(withVC: vc) {
+            PiPManager.shared!.stopPiP()
+        }
+        LCWindowMenuFacade.stashForVirtualAdoption(vc, dataUUID: appInfo.dataUUID)
+        let currentScene = sceneDelegate.window?.windowScene
+        guard LCWindowMenuFacade.openVirtualWindow(displayName: appInfo.displayName, bundleId: appInfo.bundleId, dataUUID: appInfo.dataUUID, excludingScene: currentScene) else {
+            // No host scene — put the guest back where it was.
+            _ = LCWindowMenuFacade.takeVirtualAdoption(dataUUID: appInfo.dataUUID)
+            isMigrating = false
+            return
+        }
+        MultitaskWindowManager.appDict.removeValue(forKey: appInfo.dataUUID)
+        requestSceneDestruction(isManual: true)
+    }
+
+    private func restartNativeGuest(appInfo: MultitaskAppInfo) {
+        let oldPid = Int32(pid)
+        if let vc = LCWindowMenuFacade.sceneVC(dataUUID: appInfo.dataUUID) {
+            vc.terminate()
+        }
+        show = false
+        LCWindowMenuFacade.restartGuest(bundleId: appInfo.bundleId, dataUUID: appInfo.dataUUID, pid: oldPid)
+        requestSceneDestruction(isManual: true)
+    }
+
     private func requestSceneDestruction(isManual: Bool = false) {
         if isManual {
             didRequestManualClose = true

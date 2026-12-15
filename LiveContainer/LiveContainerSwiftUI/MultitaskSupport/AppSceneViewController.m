@@ -448,5 +448,21 @@
     return _hostingController != nil;
 }
 
+// Custom v13: called after this VC has been reparented into the other
+// window mode. The guest process / extension request is untouched.
+- (void)prepareForWindowMigrationToNative:(BOOL)native {
+    self.isNativeWindow = native;
+    if (self.sceneID && self.view.window.windowScene) {
+        [self.view.window.windowScene _registerSettingsDiffActionArray:@[self] forKey:self.sceneID];
+    }
+    __weak typeof(self) weakSelf = self;
+    [self updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
+        settings.statusBarDisabled = !native;
+        settings.foreground = YES;
+        (void)weakSelf;
+    }];
+    [self.view setNeedsLayout];
+}
+
 @end
  

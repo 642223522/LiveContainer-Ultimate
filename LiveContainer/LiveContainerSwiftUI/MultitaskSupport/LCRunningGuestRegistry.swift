@@ -125,4 +125,69 @@ import UIKit
         LCUtils.appGroupUserDefault.removeObject(forKey: key)
         return NSCoder.cgRect(for: str)
     }
+
+    // MARK: Custom v13 live window-mode migration (virtual ⇄ native)
+    //
+    // The guest's AppSceneViewController owns the LiveProcess extension
+    // request; moving that VC between the decorated virtual window and
+    // the native WindowGroup scene migrates the guest WITHOUT restarting
+    // its process. These registries hand the VC across the two hosts.
+
+    private static var pendingNativeAdoption: [String: AppSceneViewController] = [:]
+    private static var pendingVirtualAdoption: [String: AppSceneViewController] = [:]
+    private static var liveSceneVCs: [String: WeakSceneVC] = [:]
+
+    private final class WeakSceneVC {
+        weak var vc: AppSceneViewController?
+        init(_ vc: AppSceneViewController) { self.vc = vc }
+    }
+
+    @objc static func registerSceneVC(_ vc: AppSceneViewController, dataUUID: String) {
+        liveSceneVCs[dataUUID] = WeakSceneVC(vc)
+    }
+
+    static func sceneVC(dataUUID: String) -> AppSceneViewController? {
+        liveSceneVCs[dataUUID]?.vc
+    }
+
+    @objc static func stashForNativeAdoption(_ vc: AppSceneViewController, dataUUID: String) {
+        pendingNativeAdoption[dataUUID] = vc
+    }
+
+    @objc static func takeNativeAdoption(dataUUID: String) -> AppSceneViewController? {
+        pendingNativeAdoption.removeValue(forKey: dataUUID)
+    }
+
+    @objc static func stashForVirtualAdoption(_ vc: AppSceneViewController, dataUUID: String) {
+        pendingVirtualAdoption[dataUUID] = vc
+    }
+
+    @objc static func takeVirtualAdoption(dataUUID: String) -> AppSceneViewController? {
+        pendingVirtualAdoption.removeValue(forKey: dataUUID)
+    }
+
+    /// Open the native system window for a guest whose VC was stashed
+    /// for adoption (virtual → native).
+    @objc static func openNativeWindow(displayName: String, bundleId: String, dataUUID: String) {
+        if #available(iOS 16.1, *) {
+            MultitaskWindowManager.openAppWindow(displayName: displayName, dataUUID: dataUUID, bundleId: bundleId, pidCallback: nil)
+        }
+    }
+
+    /// Native → virtual: create the decorated window, which adopts the
+    /// stashed VC in its initializer. Returns false if no host window.
+    /// `excludingScene` is the guest's native scene being left.
+    @discardableResult
+    static func openVirtualWindow(displayName: String, bundleId: String, dataUUID: String, excludingScene: UIWindowScene?) -> Bool {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .filter { $0 != excludingScene && $0.session.role == .windowApplication }
+        let hostScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        guard let rootVC = hostScene?.keyWindow?.rootViewController else { return false }
+        let decorated = DecoratedAppSceneViewController(windowName: displayName, bundleId: bundleId, dataUUID: dataUUID, rootVC: rootVC)
+        // Delegate can be nilled by the window move; re-wire explicitly.
+        decorated.appSceneVC.delegate = decorated
+        decorated.view.autoresizingMask = [.flexibleTopMargin, .flexibleLeftMargin, .flexibleRightMargin, .flexibleBottomMargin]
+        decorated.view.center = rootVC.view.center
+        return true
+    }
 }

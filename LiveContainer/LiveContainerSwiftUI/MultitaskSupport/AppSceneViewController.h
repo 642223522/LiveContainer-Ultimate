@@ -45,5 +45,9 @@ API_AVAILABLE(ios(16.0))
 - (void)openURLScheme:(NSString *)urlString;
 - (void)handleStatusBarTapAction:(UIAction *)action;
 - (BOOL)usesHostingControllerAPI;
+// Custom v13: live window-mode migration (virtual ⇄ native). Re-registers
+// scene-settings diffs on the new host window scene and flips the
+// native/virtual status-bar behaviour without restarting the guest.
+- (void)prepareForWindowMigrationToNative:(BOOL)native NS_SWIFT_NAME(prepareForWindowMigration(toNative:));
 @end
 

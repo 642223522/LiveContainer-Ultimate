@@ -1532,22 +1532,43 @@ private struct LCTranslatableSection: View {
     @State private var isTranslating = false
     @State private var translationFailed = false
 
+    /// True when most letters are CJK — already Chinese, no translation
+    /// button needed.
+    static func isPredominantlyChinese(_ text: String) -> Bool {
+        var cjk = 0
+        var letters = 0
+        for scalar in text.unicodeScalars {
+            if (0x4E00...0x9FFF).contains(scalar.value) || (0x3400...0x4DBF).contains(scalar.value) {
+                cjk += 1
+                letters += 1
+            } else if CharacterSet.letters.contains(scalar) {
+                letters += 1
+            }
+        }
+        return letters > 0 && Double(cjk) / Double(letters) > 0.5
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(title)
                     .font(.headline)
                 Spacer()
-                if #available(iOS 18.0, *) {
+                // Custom v13: default shows ORIGINAL text. One button
+                // flips 翻译 → 原文 → 翻译. Hidden entirely when the
+                // source text is already predominantly Chinese (showing
+                // a 翻译 button there made it look pre-translated with
+                // no way back to the original — device finding).
+                if #available(iOS 18.0, *), !Self.isPredominantlyChinese(text) {
                     if isTranslating {
                         ProgressView()
                     } else if translatedText != nil {
-                        Picker("", selection: $showsTranslation) {
-                            Text("原文").tag(false)
-                            Text("译文").tag(true)
+                        Button {
+                            showsTranslation.toggle()
+                        } label: {
+                            Label(showsTranslation ? "原文" : "译文", systemImage: "translate")
+                                .font(.subheadline)
                         }
-                        .pickerStyle(.segmented)
-                        .frame(width: 130)
                     } else {
                         Button {
                             isTranslating = true

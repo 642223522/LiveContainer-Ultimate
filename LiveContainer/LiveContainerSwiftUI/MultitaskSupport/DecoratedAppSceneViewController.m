@@ -19,6 +19,13 @@
 @property(nonatomic) NSString* bundleId;
 @property(nonatomic) UILabel* titleLabel;
 @property(nonatomic) UIView* statusDotView;
+// Custom v13: compact title bar — cap title-view width so the five
+// buttons can never be pushed off/clipped in a narrow window.
+@property(nonatomic) UIStackView* titleStackView;
+@property(nonatomic) UIImageView* titleIconView;
+@property(nonatomic) NSLayoutConstraint* titleWidthConstraint;
+@property(nonatomic) BOOL isMigratingToNative;
+@property(nonatomic) BOOL titleBarWasNarrow;
 @end
 
 @implementation DecoratedAppSceneViewController
@@ -32,7 +39,20 @@
     _bundleId = bundleId;
     _scaleRatio = 1.0;
     _isMaximized = [NSUserDefaults.lcUserDefaults boolForKey:@"LCLaunchMultitaskMaximized"];
-    _appSceneVC = [[AppSceneViewController alloc] initWithBundleId:bundleId dataUUID:dataUUID delegate:self];
+    // Custom v13: live migration back from a native window — adopt the
+    // existing AppSceneVC (same LiveProcess request, guest not restarted)
+    // instead of spawning a new guest process.
+    AppSceneViewController *adoptedVC = [LCWindowMenuFacade takeVirtualAdoptionWithDataUUID:dataUUID];
+    if (adoptedVC) {
+        _appSceneVC = adoptedVC;
+        _appSceneVC.delegate = self;
+        _appSceneVC.scaleRatio = 1.0;
+        _appSceneVC.contentView.autoresizingMask = UIViewAutoresizingNone;
+        _appSceneVC.contentView.transform = CGAffineTransformIdentity;
+        self.pid = adoptedVC.pid;
+    } else {
+        _appSceneVC = [[AppSceneViewController alloc] initWithBundleId:bundleId dataUUID:dataUUID delegate:self];
+    }
     self.title = windowName;
     [self setupDecoratedView];
     
@@ -48,33 +68,33 @@
     // Custom: visible PiP button in the title bar (was only in title menu).
     // PiP is manual only (v10: v9 auto-PiP removed).
     UIImage *pipImage = [UIImage systemImageNamed:@"pip.enter"];
-    UIImageConfiguration *pipConfig = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium];
+    UIImageConfiguration *pipConfig = [UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightMedium];
     pipImage = [pipImage imageWithConfiguration:pipConfig];
     UIBarButtonItem *pipButton = [[UIBarButtonItem alloc] initWithImage:pipImage style:UIBarButtonItemStylePlain target:self action:@selector(togglePiP)];
     pipButton.tintColor = [UIColor systemBlueColor];
 
     UIImage *minimizeImage = [UIImage systemImageNamed:@"minus.circle"];
-    UIImageConfiguration *minimizeConfig = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium];
+    UIImageConfiguration *minimizeConfig = [UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightMedium];
     minimizeImage = [minimizeImage imageWithConfiguration:minimizeConfig];
     UIBarButtonItem *minimizeButton = [[UIBarButtonItem alloc] initWithImage:minimizeImage style:UIBarButtonItemStylePlain target:self action:@selector(minimizeWindow)];
     minimizeButton.tintColor = [UIColor systemYellowColor];
     
     NSString *maximizeImageName = _isMaximized ? @"arrow.down.right.and.arrow.up.left.circle" : @"arrow.up.left.and.arrow.down.right.circle";
     UIImage *maximizeImage = [UIImage systemImageNamed:maximizeImageName];
-    UIImageConfiguration *maximizeConfig = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium];
+    UIImageConfiguration *maximizeConfig = [UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightMedium];
     maximizeImage = [maximizeImage imageWithConfiguration:maximizeConfig];
     self.maximizeButton = [[UIBarButtonItem alloc] initWithImage:maximizeImage style:UIBarButtonItemStylePlain target:self action:@selector(maximizeWindow)];
     self.maximizeButton.tintColor = [UIColor systemGreenColor];
     
     UIImage *closeImage = [UIImage systemImageNamed:@"xmark.circle"];
-    UIImageConfiguration *closeConfig = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium];
+    UIImageConfiguration *closeConfig = [UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightMedium];
     closeImage = [closeImage imageWithConfiguration:closeConfig];
     UIBarButtonItem *closeButton = [[UIBarButtonItem alloc] initWithImage:closeImage style:UIBarButtonItemStylePlain target:self action:@selector(closeWindow)];
     closeButton.tintColor = [UIColor systemRedColor];
     
     // Custom v12: visible menu button (Gnoix title bar: menu/PiP/min/max/close).
     UIImage *menuImage = [UIImage systemImageNamed:@"ellipsis.circle"];
-    menuImage = [menuImage imageWithConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium]];
+    menuImage = [menuImage imageWithConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightMedium]];
     UIBarButtonItem *menuButton = [[UIBarButtonItem alloc] initWithImage:menuImage style:UIBarButtonItemStylePlain target:nil action:nil];
     menuButton.menu = [self buildWindowMenu];
     // Rebuild on each presentation so PID/toggle states are current.
@@ -90,7 +110,7 @@
     }
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self adjustNavigationBarButtonSpacingWithNegativeSpacing:-8.0 rightMargin:-4.0];
+        [self adjustNavigationBarButtonSpacingWithNegativeSpacing:-16.0 rightMargin:-8.0];
     });
 
     // Custom v12: icon + green status dot + name (+ scale %) title view.
@@ -106,6 +126,15 @@
     CGRect savedFrame = [LCWindowMenuFacade consumeWindowFrameWithDataUUID:dataUUID];
     if (!CGRectIsEmpty(savedFrame) && !_isMaximized) {
         self.view.frame = savedFrame;
+        [self updateOriginalFrame];
+    }
+    if (adoptedVC) {
+        // Delegate may have been nilled by the window move; re-wire and
+        // re-register scene-settings diffs on the host window scene.
+        _appSceneVC.delegate = self;
+        [_appSceneVC prepareForWindowMigrationToNative:NO];
+        [LCRunningGuestRegistry.shared registerGuestWithDataUUID:dataUUID pid:adoptedVC.pid];
+        self.statusDotView.backgroundColor = UIColor.systemGreenColor;
         [self updateOriginalFrame];
     }
 
@@ -203,37 +232,72 @@
     UIStackView *stack = [[UIStackView alloc] init];
     stack.axis = UILayoutConstraintAxisHorizontal;
     stack.alignment = UIStackViewAlignmentCenter;
-    stack.spacing = 6;
+    stack.spacing = 4;
 
+    self.titleStackView = stack;
     UIImage *icon = [LCWindowMenuFacade iconForBundlePath:self.bundleId];
     if (icon) {
         UIImageView *iconView = [[UIImageView alloc] initWithImage:icon];
+        self.titleIconView = iconView;
         iconView.contentMode = UIViewContentModeScaleAspectFill;
         iconView.clipsToBounds = YES;
-        iconView.layer.cornerRadius = 6;
-        [iconView.widthAnchor constraintEqualToConstant:26].active = YES;
-        [iconView.heightAnchor constraintEqualToConstant:26].active = YES;
+        iconView.layer.cornerRadius = 5;
+        [iconView.widthAnchor constraintEqualToConstant:20].active = YES;
+        [iconView.heightAnchor constraintEqualToConstant:20].active = YES;
         [stack addArrangedSubview:iconView];
     }
 
     self.statusDotView = [[UIView alloc] init];
     self.statusDotView.backgroundColor = UIColor.systemGreenColor;
-    self.statusDotView.layer.cornerRadius = 4;
-    [self.statusDotView.widthAnchor constraintEqualToConstant:8].active = YES;
-    [self.statusDotView.heightAnchor constraintEqualToConstant:8].active = YES;
+    self.statusDotView.layer.cornerRadius = 3;
+    [self.statusDotView.widthAnchor constraintEqualToConstant:6].active = YES;
+    [self.statusDotView.heightAnchor constraintEqualToConstant:6].active = YES;
     [stack addArrangedSubview:self.statusDotView];
 
     self.titleLabel = [[UILabel alloc] init];
-    self.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    self.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
     self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    // Name truncates first; buttons never give up space.
+    [self.titleLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
     [stack addArrangedSubview:self.titleLabel];
     [self updateTitleLabel];
 
     self.navigationItem.titleView = stack;
+    // Hard cap, tightened per-layout in viewDidLayoutSubviews.
+    self.titleWidthConstraint = [stack.widthAnchor constraintLessThanOrEqualToConstant:220];
+    self.titleWidthConstraint.active = YES;
+}
+
+// Custom v13: keep all five title-bar buttons visible at any window
+// width — shrink the title view (hide scale %, then icon, truncate
+// name) instead of letting UINavigationBar clip the buttons away.
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat width = self.view.bounds.size.width;
+    if (width <= 0) return;
+    // Reserve ~150pt for the five compact buttons + margins.
+    CGFloat cap = MAX(56, width - 158);
+    if (fabs(self.titleWidthConstraint.constant - cap) > 1) {
+        self.titleWidthConstraint.constant = cap;
+    }
+    BOOL narrow = width < 340;
+    BOOL veryNarrow = width < 260;
+    if (self.titleIconView.hidden != veryNarrow) {
+        self.titleIconView.hidden = veryNarrow;
+    }
+    if (self.statusDotView.hidden != veryNarrow) {
+        self.statusDotView.hidden = veryNarrow;
+    }
+    // Scale % is the first thing dropped when narrow.
+    if (narrow != self.titleBarWasNarrow) {
+        self.titleBarWasNarrow = narrow;
+        [self updateTitleLabel];
+    }
 }
 
 - (void)updateTitleLabel {
-    if (self.scaleRatio != 1.0) {
+    BOOL narrow = self.view.bounds.size.width > 0 && self.view.bounds.size.width < 340;
+    if (self.scaleRatio != 1.0 && !narrow) {
         self.titleLabel.text = [NSString stringWithFormat:@"%@ · %d%%", self.title, (int)lround(self.scaleRatio * 100)];
     } else {
         self.titleLabel.text = self.title;
@@ -270,6 +334,14 @@
     }];
     jit.attributes = running ? 0 : UIMenuElementAttributesDisabled;
     [items addObject:jit];
+
+    // Custom v13: live-migrate this guest into a native system window
+    // (independent scene / split-screen card) without restarting it.
+    UIAction *toNative = [UIAction actionWithTitle:@"在独立系统窗口打开（原生分屏）" image:[UIImage systemImageNamed:@"rectangle.split.2x1"] identifier:nil handler:^(UIAction *action) {
+        [weakSelf migrateToNativeWindow];
+    }];
+    toNative.attributes = (running && UIApplication.sharedApplication.supportsMultipleScenes) ? 0 : UIMenuElementAttributesDisabled;
+    [items addObject:toNative];
 
     BOOL pipActive = [PiPManager.shared isPiPWithVC:self.appSceneVC];
     UIAction *pip = [UIAction actionWithTitle:@"lc.multitask.enablePip".loc image:[UIImage systemImageNamed:@"pip.enter"] identifier:nil handler:^(UIAction *action) {
@@ -420,6 +492,40 @@
     [self applyScale:slider.value];
 }
 
+// Custom v13: virtual → native live migration. The same AppSceneVC
+// (and its LiveProcess extension request / guest process) is handed to
+// the native WindowGroup scene, which adopts it instead of spawning a
+// new guest. This decorated window is torn down WITHOUT terminating
+// the guest; dock entry switches to the native (view=nil) form.
+- (void)migrateToNativeWindow {
+    if (self.isMigratingToNative || !self.appSceneVC.isAppRunning) return;
+    if (!UIApplication.sharedApplication.supportsMultipleScenes) return;
+    self.isMigratingToNative = YES;
+    AppSceneViewController *vc = self.appSceneVC;
+    NSString *dataUUID = self.dataUUID;
+    NSString *bundleId = self.bundleId;
+    NSString *displayName = self.title;
+    // Stop PiP first if it is showing this guest.
+    if ([PiPManager.shared isPiPWithVC:vc]) {
+        [PiPManager.shared stopPiP];
+    }
+    [LCWindowMenuFacade stashForNativeAdoption:vc dataUUID:dataUUID];
+    // Detach guest VC from this decorated window (guest keeps running;
+    // the adoption registry retains the VC).
+    [vc willMoveToParentViewController:nil];
+    [vc.view removeFromSuperview];
+    [vc removeFromParentViewController];
+    vc.delegate = nil;
+    // Open the native scene; MultitaskAppWindow adopts the stashed VC.
+    [LCWindowMenuFacade openNativeWindowWithDisplayName:displayName bundleId:bundleId dataUUID:dataUUID];
+    // Tear down the decorated shell only.
+    MultitaskDockManager *dock = [MultitaskDockManager shared];
+    [dock removeRunningApp:dataUUID];
+    [dock addRunningApp:displayName appUUID:dataUUID view:nil];
+    [self.view removeFromSuperview];
+    [self removeFromParentViewController];
+}
+
 // Custom: title-bar PiP toggle.
 - (void)togglePiP {
     if ([PiPManager.shared isPiPWithVC:self.appSceneVC]) {
@@ -487,7 +593,7 @@
         } completion:^(BOOL finished) {
             self.isMaximized = NO;
             UIImage *maximizeImage = [UIImage systemImageNamed:@"arrow.up.left.and.arrow.down.right.circle"];
-            UIImageConfiguration *maximizeConfig = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium];
+            UIImageConfiguration *maximizeConfig = [UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightMedium];
             self.maximizeButton.image = [maximizeImage imageWithConfiguration:maximizeConfig];
         }];
     } else {
@@ -507,7 +613,7 @@
             [self.view layoutIfNeeded];
         } completion:^(BOOL finished) {
             UIImage *restoreImage = [UIImage systemImageNamed:@"arrow.down.right.and.arrow.up.left.circle"];
-            UIImageConfiguration *restoreConfig = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium];
+            UIImageConfiguration *restoreConfig = [UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightMedium];
             self.maximizeButton.image = [restoreImage imageWithConfiguration:restoreConfig];
         }];
     }
@@ -656,7 +762,7 @@
         }
         
         [self updateVerticalConstraints];
-        [self adjustNavigationBarButtonSpacingWithNegativeSpacing:-8.0 rightMargin:-4.0];
+        [self adjustNavigationBarButtonSpacingWithNegativeSpacing:-16.0 rightMargin:-8.0];
         
         if(_isMaximized) {
             [self.appSceneVC updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
