@@ -1538,7 +1538,7 @@ private struct LCTranslatableSection: View {
                 Text(title)
                     .font(.headline)
                 Spacer()
-                if #available(iOS 17.4, *) {
+                if #available(iOS 18.0, *) {
                     if isTranslating {
                         ProgressView()
                     } else if translatedText != nil {
@@ -1590,8 +1590,8 @@ private struct LCTranslationTaskModifier: ViewModifier {
     let onResult: (String?) -> Void
 
     func body(content: Content) -> some View {
-        if #available(iOS 17.4, *) {
-            content.modifier(LCTranslationTaskModifier174(isActive: isActive, text: text, onResult: onResult))
+        if #available(iOS 18.0, *) {
+            content.modifier(LCTranslationTaskModifier18(isActive: isActive, text: text, onResult: onResult))
         } else {
             content
         }
@@ -1599,8 +1599,8 @@ private struct LCTranslationTaskModifier: ViewModifier {
 }
 
 #if canImport(Translation)
-@available(iOS 17.4, *)
-private struct LCTranslationTaskModifier174: ViewModifier {
+@available(iOS 18.0, *)
+private struct LCTranslationTaskModifier18: ViewModifier {
     let isActive: Bool
     let text: String
     let onResult: (String?) -> Void

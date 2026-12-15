@@ -116,13 +116,13 @@ import UIKit
     private static let frameKeyPrefix = "LCRestartWindowFrame."
 
     @objc static func saveWindowFrame(_ frame: CGRect, dataUUID: String) {
-        LCUtils.appGroupUserDefault.set(NSStringFromCGRect(frame), forKey: frameKeyPrefix + dataUUID)
+        LCUtils.appGroupUserDefault.set(NSCoder.string(for: frame), forKey: frameKeyPrefix + dataUUID)
     }
 
     @objc static func consumeWindowFrame(dataUUID: String) -> CGRect {
         let key = frameKeyPrefix + dataUUID
         guard let str = LCUtils.appGroupUserDefault.string(forKey: key) else { return .zero }
         LCUtils.appGroupUserDefault.removeObject(forKey: key)
-        return CGRectFromString(str)
+        return NSCoder.cgRect(for: str)
     }
 }
