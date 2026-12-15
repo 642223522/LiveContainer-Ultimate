@@ -375,9 +375,9 @@ struct MultitaskAppWindow: View {
             options.windowDismissalAnimation = .standard
         }
         UIApplication.shared.requestSceneSessionDestruction(session, options: options) { error in
-            if let error {
-                print("[LC] scene destruction attempt \(attempt) failed: \(error)")
-            }
+            // Custom v18 compile fix: this SDK's error handler passes a
+            // non-optional Error, so no conditional binding.
+            print("[LC] scene destruction attempt \(attempt) error: \(error)")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                 destroySceneSession(session, attempt: attempt + 1)
             }
