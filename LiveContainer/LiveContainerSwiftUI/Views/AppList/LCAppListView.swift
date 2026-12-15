@@ -2019,23 +2019,42 @@ extension LCAppListView {
                 Label("lc.appBanner.openDataFolder".loc, systemImage: "folder")
             }
         }
-        Menu {
-            Button("未分类".loc) {
-                categoryManager.setCategory(nil, for: app)
+        // Custom v20: 分类 entry replaced by red 删除卸载 (user
+        // 2026-12-15: no way to delete guests; category management
+        // stays via 管理）. Uses the existing uninstall flow with its
+        // confirm + delete-data dialogs; running guest stopped first.
+        if !app.uiIsShared {
+            Button(role: .destructive) {
+                deleteGuest(app)
+            } label: {
+                Label("删除卸载".loc, systemImage: "trash")
             }
-            ForEach(categoryManager.allCategories, id: \.self) { category in
-                Button {
-                    categoryManager.setCategory(category, for: app)
-                } label: {
-                    if categoryManager.category(for: app) == category {
-                        Label(category, systemImage: "checkmark")
-                    } else {
-                        Text(category)
-                    }
+        }
+    }
+
+    func deleteGuest(_ app: LCAppModel) {
+        let containerIds = app.appInfo.containers.map { $0.folderName }
+        LCRunningGuestRegistry.shared.killGuests(dataUUIDs: containerIds)
+        guard let bundlePath = app.appInfo.bundlePath(),
+              let presenter = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive })?
+                .keyWindow?.rootViewController else {
+            return
+        }
+        // Give the killed guest a beat to die before files go away.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            Self.uninstallApp(
+                bundlePath: bundlePath,
+                folderName: app.appInfo.relativeBundlePath ?? "",
+                isShared: app.uiIsShared,
+                presenter: presenter
+            ) { [weak self] success, error in
+                if !success, let error {
+                    self?.errorInfo = error
+                    self?.errorShow = true
                 }
             }
-        } label: {
-            Label("分类".loc, systemImage: "tag")
         }
     }
 

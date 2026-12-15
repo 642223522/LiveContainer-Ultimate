@@ -41,6 +41,20 @@ import UIKit
         }
     }
 
+    /// Custom v20: stop live guests for the given containers (used
+    /// before uninstall so files are not deleted under a running app).
+    func killGuests(dataUUIDs: [String]) {
+        lock.lock()
+        let targets = dataUUIDs.compactMap { pids[$0] }
+        lock.unlock()
+        for pid in targets where pid > 0 {
+            kill(pid, SIGKILL)
+        }
+        for uuid in dataUUIDs {
+            unregisterGuest(dataUUID: uuid)
+        }
+    }
+
     /// True if any of the given container folder names has a live guest.
     /// Dead pids are pruned lazily so a killed guest never keeps its dot.
     func isRunning(dataUUIDs: [String]) -> Bool {
