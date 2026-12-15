@@ -503,7 +503,7 @@ struct NativeWindowMenuButton: UIViewRepresentable {
                             withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold))
         button.setImage(image, for: .normal)
         button.tintColor = .secondaryLabel
-        button.backgroundColor = UIColor.systemChromeMaterial.withAlphaComponent(0.85)
+        button.backgroundColor = UIColor.secondarySystemBackground.withAlphaComponent(0.9)
         button.layer.cornerRadius = 14
         button.clipsToBounds = true
         button.showsMenuAsPrimaryAction = true
