@@ -1002,12 +1002,41 @@ struct LCIntegratedSigningView: View {
                     Label(model.refreshing ? "刷新中…" : "立即刷新签名", systemImage: "arrow.clockwise")
                     Spacer()
                     if model.refreshing {
-                        ProgressView(value: model.refreshProgress)
-                            .frame(width: 90)
+                        Text(model.refreshProgress > 0
+                             ? "\(Int(model.refreshProgress * 100))%"
+                             : "处理中")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
             .disabled(model.refreshing)
+            if model.refreshing {
+                // Custom v25: full-width visible progress. Real
+                // fraction when the pipeline reports it;
+                // indeterminate animated bar while it is still 0
+                // (previously a thin static line at 0%).
+                if model.refreshProgress > 0 {
+                    ProgressView(value: min(model.refreshProgress, 1))
+                        .progressViewStyle(.linear)
+                        .tint(.accentColor)
+                } else {
+                    TimelineView(.animation(minimumInterval: 0.05)) { context in
+                        let phase = context.date.timeIntervalSinceReferenceDate
+                            .truncatingRemainder(dividingBy: 1.2) / 1.2
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.secondary.opacity(0.25))
+                                Capsule().fill(Color.accentColor)
+                                    .frame(width: geo.size.width * 0.35)
+                                    .offset(x: geo.size.width * (phase * 1.35 - 0.35))
+                            }
+                        }
+                        .frame(height: 6)
+                        .clipShape(Capsule())
+                    }
+                }
+            }
             if let status = model.statusMessage {
                 Text(status)
                     .font(.caption)
