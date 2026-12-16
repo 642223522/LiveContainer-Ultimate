@@ -1021,8 +1021,6 @@ struct LCIntegratedSigningView: View {
             }
         } header: {
             Text("刷新")
-        } footer: {
-            Text("走现有无头刷新链路（与快捷指令同一条），06:30 自动刷新不受影响。")
         }
     }
 
