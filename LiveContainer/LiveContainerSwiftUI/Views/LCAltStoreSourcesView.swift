@@ -1096,7 +1096,7 @@ private struct ManageSourcesSheet: View {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Label("GitHub 令牌".loc, systemImage: "key")
-                                .bold()
+                                .font(.headline)
                             Spacer()
                             Text(githubTokenSaved ? "已填写".loc : "未填写令牌".loc)
                                 .font(.caption)
