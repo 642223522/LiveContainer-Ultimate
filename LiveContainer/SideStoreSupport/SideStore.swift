@@ -230,7 +230,7 @@ class RefreshHandler: NSObject, RefreshServer {
         }
     }
 
-    func signInFinished(_ error: String?) {
+    func sign(inFinished error: String?) {
         if let error {
             resumeSignIn(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: error]))
         } else {
