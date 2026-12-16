@@ -238,6 +238,7 @@ struct LCGitHubReleasesView: View {
     @State private var downloadedFile: URL? = nil
     @State private var showInstallOrExport = false
     @State private var detailRelease: GitHubRelease? = nil
+    @State private var toastMessage: String? = nil
 
     var body: some View {
         NavigationView {
@@ -321,6 +322,28 @@ struct LCGitHubReleasesView: View {
         } message: {
             Text(downloadedFile?.lastPathComponent ?? "")
         }
+        .overlay(alignment: .bottom) {
+            if let toastMessage {
+                Text(toastMessage)
+                    .font(.subheadline)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Capsule().fill(Color(uiColor: UIColor.secondarySystemBackground)))
+                    .shadow(radius: 6)
+                    .transition(.opacity)
+                    .padding(.bottom, 24)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: toastMessage)
+    }
+
+    private func showToast(_ message: String) {
+        toastMessage = message
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            if toastMessage == message {
+                toastMessage = nil
+            }
+        }
     }
 
     private func assetRow(_ asset: GitHubRelease.Asset) -> some View {
@@ -400,6 +423,7 @@ struct LCGitHubReleasesView: View {
         } catch {
             installURL = fileURL
         }
+        showToast("临时文件已删除".loc)
         onInstallChosen()
         dismiss()
         DataManager.shared.model.selectedTab = .apps
@@ -415,12 +439,14 @@ struct LCGitHubReleasesView: View {
         LCExportPresenter.export(urls: [fileURL]) {
             // Auto-delete the downloaded temp copy after export.
             try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+            showToast("临时文件已删除".loc)
         }
     }
 
     private func discardDownloaded() {
         if let fileURL = downloadedFile {
             try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+            showToast("临时文件已删除".loc)
         }
         downloadedFile = nil
     }
@@ -428,7 +454,7 @@ struct LCGitHubReleasesView: View {
 
 
 /// Custom v26: full release notes for one GitHub release.
-private struct GitHubReleaseDetailView: View {
+struct GitHubReleaseDetailView: View {
     let release: GitHubRelease
     let onDownload: (GitHubRelease.Asset) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -450,10 +476,10 @@ private struct GitHubReleaseDetailView: View {
                         .foregroundStyle(.secondary)
                     }
                     if let notes = release.body, !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(markdown(notes))
-                            .font(.system(size: 15))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        // Custom v28: offline translation (same flow
+                        // as store source detail), original/译文
+                        // toggle, hidden when notes already Chinese.
+                        LCTranslatableSection(title: "发行说明".loc, text: notes, markdown: true)
                     } else {
                         Text("这个发行版没有说明。".loc)
                             .foregroundStyle(.secondary)

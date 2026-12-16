@@ -222,9 +222,14 @@ final class AltStoreSourcesViewModel: ObservableObject {
     // old; manual refresh always forces. Token-aware via
     // GitHubRelease.fetchReleases (v26).
     struct GitHubHomeItem {
-        var release: GitHubRelease?
+        // Custom v28: keep ALL fetched releases so the home section
+        // can expand inline like other sources.
+        var releases: [GitHubRelease] = []
         var isLoading = false
         var error: String?
+        var release: GitHubRelease? {
+            releases.first { !$0.ipaAssets.isEmpty } ?? releases.first
+        }
     }
     @Published private(set) var githubHome: [String: GitHubHomeItem] = [:]
     private let githubLastRefreshKey = "LCGitHubHomeLastRefresh"
@@ -232,12 +237,12 @@ final class AltStoreSourcesViewModel: ObservableObject {
     func loadGitHubHomeIfNeeded() {
         for repo in githubRepos where githubHome[repo] == nil {
             if let cached = loadGitHubCache(repo: repo) {
-                githubHome[repo] = GitHubHomeItem(release: cached)
+                githubHome[repo] = GitHubHomeItem(releases: cached)
             }
         }
         let last = UserDefaults.standard.object(forKey: githubLastRefreshKey) as? Date
         let stale = last.map { Date().timeIntervalSince($0) > 3600 } ?? true
-        let missing = githubRepos.contains { githubHome[$0]?.release == nil }
+        let missing = githubRepos.contains { githubHome[$0]?.releases.isEmpty ?? true }
         if stale || missing {
             Task { await refreshGitHubHome() }
         }
@@ -252,20 +257,19 @@ final class AltStoreSourcesViewModel: ObservableObject {
 
     func refreshGitHubRepo(_ repo: String) async {
         var item = githubHome[repo] ?? GitHubHomeItem()
-        item.isLoading = item.release == nil
+        item.isLoading = item.releases.isEmpty
         item.error = nil
         githubHome[repo] = item
         do {
             let releases = try await GitHubRelease.fetchReleases(repo: repo)
-            let latest = releases.first { !$0.ipaAssets.isEmpty } ?? releases.first
-            githubHome[repo] = GitHubHomeItem(release: latest)
-            if let latest, let data = try? JSONEncoder().encode(latest) {
+            githubHome[repo] = GitHubHomeItem(releases: releases)
+            if let data = try? JSONEncoder().encode(releases) {
                 storeGitHubCache(data, repo: repo)
             }
         } catch {
             var failed = githubHome[repo] ?? GitHubHomeItem()
             failed.isLoading = false
-            if failed.release == nil {
+            if failed.releases.isEmpty {
                 failed.error = error.localizedDescription
             }
             githubHome[repo] = failed
@@ -278,10 +282,17 @@ final class AltStoreSourcesViewModel: ObservableObject {
         return dir.appendingPathComponent(name)
     }
 
-    private func loadGitHubCache(repo: String) -> GitHubRelease? {
+    private func loadGitHubCache(repo: String) -> [GitHubRelease]? {
         guard let url = githubCacheURL(repo: repo),
               let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(GitHubRelease.self, from: data)
+        if let all = try? JSONDecoder().decode([GitHubRelease].self, from: data) {
+            return all
+        }
+        // v27 cache held only the latest release.
+        if let single = try? JSONDecoder().decode(GitHubRelease.self, from: data) {
+            return [single]
+        }
+        return nil
     }
 
     private func storeGitHubCache(_ data: Data, repo: String) {
@@ -788,6 +799,7 @@ struct LCSourcesView: View {
     @State private var selectedSourceURL: URL? = nil
     @State private var selectedGitHubRepo: String? = nil
     @State private var githubRepoToOpen: String? = nil
+    @State private var expandedGitHubRepos: Set<String> = []
 
     @EnvironmentObject private var sharedModel : SharedModel
     @Environment(\.dismiss) private var dismiss
@@ -855,8 +867,17 @@ struct LCSourcesView: View {
                                 LCGitHubHomeSectionView(
                                     repo: repo,
                                     item: viewModel.githubHome[repo],
+                                    isExpanded: expandedGitHubRepos.contains(repo) || selectedGitHubRepo == repo,
                                     onRefresh: { Task { await viewModel.refreshGitHubRepo(repo) } },
-                                    onOpen: { githubRepoToOpen = repo }
+                                    onOpen: { githubRepoToOpen = repo },
+                                    onInstallChosen: { dismiss() },
+                                    toggleExpanded: {
+                                        if expandedGitHubRepos.contains(repo) {
+                                            expandedGitHubRepos.remove(repo)
+                                        } else {
+                                            expandedGitHubRepos.insert(repo)
+                                        }
+                                    }
                                 )
                                 .padding(.horizontal)
                             }
@@ -1002,6 +1023,7 @@ struct LCSourcesView: View {
                                    selected: selectedGitHubRepo == repo) {
                         selectedSourceURL = nil
                         selectedGitHubRepo = selectedGitHubRepo == repo ? nil : repo
+                        expandedGitHubRepos.insert(repo)
                     }
                 }
                 Button {
@@ -2001,9 +2023,10 @@ private struct LCSourceAppDetailView: View {
 /// Text section with system offline translation (Translation framework,
 /// on-device language packs only — no network translation service) and an
 /// original/translation toggle.
-private struct LCTranslatableSection: View {
+struct LCTranslatableSection: View {
     let title: String
     let text: String
+    var markdown: Bool = false
     @State private var translatedText: String? = nil
     @State private var showsTranslation = false
     @State private var isTranslating = false
@@ -2023,6 +2046,17 @@ private struct LCTranslatableSection: View {
             }
         }
         return letters > 0 && Double(cjk) / Double(letters) > 0.5
+    }
+
+    private var displayText: AttributedString {
+        let shown = showsTranslation ? (translatedText ?? text) : text
+        if markdown,
+           let attributed = try? AttributedString(
+               markdown: shown,
+               options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
+            return attributed
+        }
+        return AttributedString(shown)
     }
 
     var body: some View {
@@ -2057,9 +2091,10 @@ private struct LCTranslatableSection: View {
                     }
                 }
             }
-            Text(showsTranslation ? (translatedText ?? text) : text)
+            Text(displayText)
                 .font(.body)
                 .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
             if let translationError {
                 Text(translationError)
                     .font(.footnote)
@@ -2211,21 +2246,33 @@ private struct LCTranslationTaskModifier18: ViewModifier {
 #endif
 
 
-// Custom v27: one added GitHub repo as a store-home section —
-// latest release tag + IPA assets; tapping opens the existing
-// releases page (download -> install/export, release notes).
+// Custom v27/v28: one added GitHub repo as a store-home section.
+// v28: tapping the arrow expands inline like other sources and
+// shows ALL releases (tag/name, IPA download, 发行说明), download
+// runs here with install/export + temp-cleanup toast.
 private struct LCGitHubHomeSectionView: View {
     let repo: String
     let item: AltStoreSourcesViewModel.GitHubHomeItem?
+    let isExpanded: Bool
     let onRefresh: () -> Void
     let onOpen: () -> Void
+    let onInstallChosen: () -> Void
+    let toggleExpanded: () -> Void
+
+    @StateObject private var downloader = LCIPADownloader()
+    @State private var downloadingAssetId: String? = nil
+    @State private var downloadedFile: URL? = nil
+    @State private var showInstallOrExport = false
+    @State private var detailRelease: GitHubRelease? = nil
+    @State private var toastMessage: String? = nil
+    @State private var downloadError: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 12) {
-                Button(action: onOpen) {
+                Button(action: toggleExpanded) {
                     HStack(spacing: 10) {
-                        Image(systemName: "chevron.down")
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                             .foregroundStyle(.secondary)
                         Image(systemName: "chevron.left.forwardslash.chevron.right")
                             .frame(width: 36, height: 36)
@@ -2255,54 +2302,197 @@ private struct LCGitHubHomeSectionView: View {
                 Text(release.name?.isEmpty == false ? "\(release.tagName) · \(release.name!)" : release.tagName)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                if release.ipaAssets.isEmpty {
-                    Text("这个仓库的发行版里没有 IPA 安装包。".loc)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                } else {
-                    VStack(spacing: 12) {
-                        ForEach(release.ipaAssets) { asset in
-                            Button(action: onOpen) {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "shippingbox")
-                                        .foregroundStyle(.secondary)
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(asset.name)
-                                            .font(.system(size: 14))
-                                            .lineLimit(2)
-                                            .multilineTextAlignment(.leading)
-                                        Text(ByteCountFormatter.string(fromByteCount: asset.size, countStyle: .file))
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    Text("下载".loc)
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 6)
-                                        .background(Capsule().fill(Color.accentColor.opacity(0.15)))
-                                }
-                                .padding(12)
-                                .background(RoundedRectangle(cornerRadius: 16).fill(Color(uiColor: UIColor.secondarySystemBackground)))
-                            }
-                            .buttonStyle(.plain)
-                        }
+            }
+
+            if let downloadError {
+                Text(downloadError)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+
+            if isExpanded {
+                if let releases = item?.releases, !releases.isEmpty {
+                    if releases.allSatisfy({ $0.ipaAssets.isEmpty }) {
+                        Text("这个仓库的发行版里没有 IPA 安装包。".loc)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
+                    ForEach(releases) { release in
+                        releaseBlock(release)
+                    }
+                } else if let error = item?.error {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(error)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Button("lc.sources.refresh".loc, action: onRefresh)
+                            .font(.footnote)
+                    }
+                    .padding()
+                    .background(RoundedRectangle(cornerRadius: 18).fill(Color(uiColor: UIColor.secondarySystemBackground)))
+                } else {
+                    ProgressView("lc.sources.loading".loc)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-            } else if let error = item?.error {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(error)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Button("lc.sources.refresh".loc, action: onRefresh)
-                        .font(.footnote)
-                }
-                .padding()
-                .background(RoundedRectangle(cornerRadius: 18).fill(Color(uiColor: UIColor.secondarySystemBackground)))
-            } else {
-                ProgressView("lc.sources.loading".loc)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if let error = item?.error, item?.releases.isEmpty != false {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
         }
+        .overlay(alignment: .bottom) {
+            if let toastMessage {
+                Text(toastMessage)
+                    .font(.subheadline)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Capsule().fill(Color(uiColor: UIColor.secondarySystemBackground)))
+                    .shadow(radius: 6)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: toastMessage)
+        .sheet(item: $detailRelease) { release in
+            GitHubReleaseDetailView(release: release) { asset in
+                detailRelease = nil
+                startDownload(asset)
+            }
+        }
+        .confirmationDialog(
+            "下载完成".loc,
+            isPresented: $showInstallOrExport,
+            titleVisibility: .visible
+        ) {
+            Button("安装到容器".loc) { installDownloaded() }
+            Button("导出保存".loc) { exportDownloaded() }
+            Button("lc.common.cancel".loc, role: .cancel) { discardDownloaded() }
+        } message: {
+            Text(downloadedFile?.lastPathComponent ?? "")
+        }
+    }
+
+    private func releaseBlock(_ release: GitHubRelease) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(release.name?.isEmpty == false ? "\(release.tagName) · \(release.name!)" : release.tagName)
+                    .font(.subheadline).bold()
+                    .lineLimit(1)
+                if let published = release.publishedAt {
+                    Text(String(published.prefix(10)))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("发行说明".loc) { detailRelease = release }
+                    .font(.caption)
+            }
+            ForEach(release.ipaAssets) { asset in
+                assetRow(asset)
+            }
+        }
+    }
+
+    private func assetRow(_ asset: GitHubRelease.Asset) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "shippingbox")
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(asset.name)
+                    .font(.system(size: 14))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                Text(ByteCountFormatter.string(fromByteCount: asset.size, countStyle: .file))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if downloadingAssetId == asset.id && downloader.isDownloading {
+                VStack(spacing: 4) {
+                    ProgressView(value: downloader.progress)
+                        .frame(width: 70)
+                    Text("\(Int(downloader.progress * 100))%")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Button("下载".loc) { startDownload(asset) }
+                    .buttonStyle(.bordered)
+                    .disabled(downloader.isDownloading)
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 16).fill(Color(uiColor: UIColor.secondarySystemBackground)))
+    }
+
+    private func showToast(_ message: String) {
+        toastMessage = message
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            if toastMessage == message {
+                toastMessage = nil
+            }
+        }
+    }
+
+    private func startDownload(_ asset: GitHubRelease.Asset) {
+        guard let url = URL(string: asset.browserDownloadUrl) else { return }
+        downloadError = nil
+        downloadingAssetId = asset.id
+        downloader.download(from: url) { result in
+            downloadingAssetId = nil
+            switch result {
+            case .success(let fileURL):
+                downloadedFile = fileURL
+                showInstallOrExport = true
+            case .failure(let error):
+                if (error as NSError).code != NSURLErrorCancelled {
+                    downloadError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func installDownloaded() {
+        guard let fileURL = downloadedFile else { return }
+        downloadedFile = nil
+        // Move into Documents/Inbox: the container installer deletes
+        // the IPA from Inbox after installing; the temp download
+        // directory is removed right away.
+        let fm = FileManager.default
+        let inbox = LCPath.docPath.appendingPathComponent("Inbox", isDirectory: true)
+        try? fm.createDirectory(at: inbox, withIntermediateDirectories: true)
+        var installURL = inbox.appendingPathComponent(fileURL.lastPathComponent)
+        if fm.fileExists(atPath: installURL.path) {
+            try? fm.removeItem(at: installURL)
+        }
+        do {
+            try fm.moveItem(at: fileURL, to: installURL)
+            try? fm.removeItem(at: fileURL.deletingLastPathComponent())
+        } catch {
+            installURL = fileURL
+        }
+        showToast("临时文件已删除".loc)
+        onInstallChosen()
+        DataManager.shared.model.selectedTab = .apps
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            NotificationCenter.default.post(name: NSNotification.InstallAppNotification,
+                                            object: ["url": installURL])
+        }
+    }
+
+    private func exportDownloaded() {
+        guard let fileURL = downloadedFile else { return }
+        downloadedFile = nil
+        LCExportPresenter.export(urls: [fileURL]) {
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+            showToast("临时文件已删除".loc)
+        }
+    }
+
+    private func discardDownloaded() {
+        if let fileURL = downloadedFile {
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+            showToast("临时文件已删除".loc)
+        }
+        downloadedFile = nil
     }
 }
