@@ -656,7 +656,10 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                             }
                             if UserDefaults.stikDebugExist() {
                                 Button {
-                                    LCUtils.openStikDebug(delegate: self, multitask: false)
+                                    // Custom v24: JIT (StikDebug) button tap
+                                    // defaults to multitask launch (user
+                                    // 2026-12-16); classic stays in menu.
+                                    LCUtils.openStikDebug(delegate: self, multitask: true)
                                 } label: {
                                     IconImageView(icon: BuiltInStikDebugAppInfo.shared.iconIsDarkIcon(darkModeIcon))
                                         .frame(width: UIFont.preferredFont(forTextStyle: .body).lineHeight, height: UIFont.preferredFont(forTextStyle: .body).lineHeight)
