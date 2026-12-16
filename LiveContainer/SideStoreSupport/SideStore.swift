@@ -246,7 +246,7 @@ class RefreshHandler: NSObject, RefreshServer {
         }
     }
 
-    func signInProgress(_ stage: String) {
+    func sign(inProgress stage: String) {
         signInProgressHandler?(stage)
     }
 
