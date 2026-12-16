@@ -1,7 +1,7 @@
 diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthManager.swift
 --- a/SideStore/Core/Auth/AuthManager.swift
 +++ b/SideStore/Core/Auth/AuthManager.swift
-@@ -214,6 +214,220 @@
+@@ -214,6 +214,225 @@
          await self.viewContext.perform {
              self.viewContext.processPendingChanges()
              self.viewContext.refreshAllObjects()
@@ -194,13 +194,18 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +                progress(stage)
 +            }
 +        )
-+        Task {
++        // Custom v24: detached so no executor/actor context from
++        // the XPC caller thread can wedge the operation, with a
++        // progress marker per sub-step for hang localization.
++        Task.detached(priority: .userInitiated) {
 +            do {
++                progress("客人：准备数据库上下文")
 +                let dbBackgroundContext = DatabaseManager.shared.persistentContainer.newBackgroundContext()
 +                let context = StandaloneOperationContext(
 +                    steps: .signIn,
 +                    dbBackgroundContext: dbBackgroundContext
 +                )
++                progress("客人：创建登录操作")
 +                let operation = try SignInOperation(
 +                    context: context,
 +                    signInHandler: handler,

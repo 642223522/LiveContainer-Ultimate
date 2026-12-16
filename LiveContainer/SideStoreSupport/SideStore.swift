@@ -89,6 +89,10 @@ class RefreshHandler: NSObject, RefreshServer {
     var verificationCodeHandler: ((String) async -> String?)? = nil
     var twoFactorMethodHandler: ((String) async -> String?)? = nil
     var signInProgressHandler: ((String) -> Void)? = nil
+    /// Custom v24: set once the guest facade entry reports in.
+    /// v23 diagnostics: hang sat between guest "解析无头入口" and
+    /// facade entry, likely a wedged reused guest process.
+    var signInGuestEntered = false
     let signInLock = NSLock()
     var launchContinuation: UnsafeContinuation<(), any Error>? = nil
     var progress: Progress? = nil
@@ -219,7 +223,29 @@ class RefreshHandler: NSObject, RefreshServer {
             signInLock.unlock()
             // Store the continuation before dispatching so an
             // immediate failure reply cannot be lost.
+            signInGuestEntered = false
             client.signIn(withEmail: email, password: password)
+            // Custom v24: if the guest facade entry never reports
+            // within 25s, the reused guest is wedged at entry.
+            // Kill it, relaunch fresh, resend once.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 25) { [weak self] in
+                guard let self, self.signInContinuation != nil, !self.signInGuestEntered else { return }
+                self.signInProgressHandler?("宿主：客人入口无响应，重启客人重试一次")
+                self.ext?._kill(9)
+                self.sideStorePid = 0
+                self.client = nil
+                Task { [weak self] in
+                    guard let self, self.signInContinuation != nil else { return }
+                    do {
+                        try await self.ensureSideStoreLaunched()
+                        guard self.signInContinuation != nil, let client = self.client else { return }
+                        self.signInProgressHandler?("宿主：客人已重启，重新发送登录请求")
+                        client.signIn(withEmail: email, password: password)
+                    } catch {
+                        self.resumeSignIn(throwing: error)
+                    }
+                }
+            }
             // Custom v22: hard 180s timeout (chooser + code entry included). Fresh login needing 2FA
             // hung forever on device (no prompt, no failure, lock
             // stuck). On timeout kill the guest so its operation
@@ -247,6 +273,9 @@ class RefreshHandler: NSObject, RefreshServer {
     }
 
     func sign(inProgress stage: String) {
+        if stage.contains("无头登录入口已进入") || stage.contains("登录核心") || stage.contains("数据库上下文") {
+            signInGuestEntered = true
+        }
         signInProgressHandler?(stage)
     }
 
