@@ -185,6 +185,11 @@ class RefreshHandler: NSObject, RefreshServer {
     func startSignIn(email: String,
                      password: String,
                      verificationCode: @escaping (String) async -> String?) async throws {
+        // Custom v22: a stale continuation from a dead guest must not
+        // block retry forever.
+        if signInContinuation != nil, sideStorePid <= 0 || getpgid(sideStorePid) <= 0 {
+            resumeSignIn(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "内嵌 SideStore 已退出，请重试"]))
+        }
         if c != nil || signInContinuation != nil {
             throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "已有刷新或登录任务在进行中"])
         }
@@ -201,8 +206,15 @@ class RefreshHandler: NSObject, RefreshServer {
             // Store the continuation before dispatching so an
             // immediate failure reply cannot be lost.
             client.signIn(withEmail: email, password: password)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 300) { [weak self] in
-                self?.resumeSignIn(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "登录超时，请重试或打开内嵌 SideStore 登录"]))
+            // Custom v22: hard 90s timeout. Fresh login needing 2FA
+            // hung forever on device (no prompt, no failure, lock
+            // stuck). On timeout kill the guest so its operation
+            // cannot wedge the next attempt, then release the lock.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self] in
+                guard let self, self.signInContinuation != nil else { return }
+                self.ext?._kill(9)
+                self.sideStorePid = 0
+                self.resumeSignIn(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "登录超时（90 秒无响应），请重试；若仍失败，打开内嵌 SideStore 登录"]))
             }
         }
     }

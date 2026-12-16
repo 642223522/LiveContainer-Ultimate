@@ -1,7 +1,7 @@
 diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthManager.swift
 --- a/SideStore/Core/Auth/AuthManager.swift
 +++ b/SideStore/Core/Auth/AuthManager.swift
-@@ -214,6 +214,179 @@
+@@ -214,6 +214,186 @@
          await self.viewContext.perform {
              self.viewContext.processPendingChanges()
              self.viewContext.refreshAllObjects()
@@ -80,9 +80,16 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +    }
 +
 +    private func prompt(_ text: String) async -> TwoFactorResponse {
++        // Custom v22: never wait forever for a code that may never
++        // be presented; cancel after 120s so login fails honestly.
 +        let code: String? = await withCheckedContinuation { continuation in
++            var resumed = false
++            let resume: (String?) -> Void = { code in
++                if !resumed { resumed = true; continuation.resume(returning: code) }
++            }
++            DispatchQueue.main.asyncAfter(deadline: .now() + 120) { resume(nil) }
 +            verificationCodeProvider(text) { code in
-+                continuation.resume(returning: code)
++                resume(code)
 +            }
 +        }
 +        guard let code, !code.isEmpty else {

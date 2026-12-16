@@ -567,7 +567,7 @@ final class LCIntegratedSigningModel: ObservableObject {
         guard !signingIn else { return }
         signingIn = true
         defer { signingIn = false }
-        statusMessage = "正在登录…"
+        statusMessage = "正在登录…需要验证码时会弹窗"
         do {
             try await LCHeadlessSignInClient.signIn(email: email, password: password) { [weak self] prompt in
                 guard let self else { return nil }
@@ -583,10 +583,45 @@ final class LCIntegratedSigningModel: ObservableObject {
     }
 
     private func requestVerificationCode(prompt: String) async -> String? {
+        // Custom v22: present via UIKit from the topmost view
+        // controller. The SwiftUI alert attached inside this sheet
+        // never appeared on device for fresh-login 2FA, leaving the
+        // guest waiting forever. 120s cap so a dismissed prompt
+        // cannot wedge the login either.
         await withCheckedContinuation { continuation in
-            verificationContinuation = continuation
-            verificationPrompt = prompt
+            var resumed = false
+            let resume: (String?) -> Void = { code in
+                if !resumed { resumed = true; continuation.resume(returning: code) }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 120) { resume(nil) }
+            let alert = UIAlertController(title: "验证码", message: prompt, preferredStyle: .alert)
+            alert.addTextField { field in
+                field.placeholder = "6 位验证码"
+                field.keyboardType = .numberPad
+                field.autocorrectionType = .no
+            }
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in resume(nil) })
+            alert.addAction(UIAlertAction(title: "提交", style: .default) { _ in
+                let code = alert.textFields?.first?.text?.trimmingCharacters(in: .whitespaces) ?? ""
+                resume(code.isEmpty ? nil : code)
+            })
+            guard let presenter = Self.topViewController() else {
+                resume(nil)
+                return
+            }
+            presenter.present(alert, animated: true)
         }
+    }
+
+    private static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = scenes.flatMap { $0.windows }.first { $0.isKeyWindow }
+            ?? scenes.flatMap { $0.windows }.first
+        var top = window?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        return top
     }
 
     func submitVerificationCode(_ code: String?) {
