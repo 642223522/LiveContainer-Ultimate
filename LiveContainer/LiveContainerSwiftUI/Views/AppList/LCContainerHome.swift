@@ -135,6 +135,21 @@ final class LCAppSizeCache: ObservableObject {
 
 // MARK: - Grid cell / list card
 
+
+// Custom v28: small JIT badge on the icon for apps with
+// 带 JIT 启动 (isJITNeeded) enabled in app settings.
+struct LCJITIconBadge: View {
+    var body: some View {
+        Text("JIT")
+            .font(.system(size: 8, weight: .heavy))
+            .foregroundColor(.white)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1.5)
+            .background(Capsule().fill(Color(uiColor: UIColor(named: "JITBadgeColor") ?? .systemPurple)))
+            .overlay(Capsule().stroke(Color(uiColor: UIColor.systemBackground), lineWidth: 1))
+    }
+}
+
 struct LCAppGridCell: View {
     @ObservedObject var model: LCAppModel
     @ObservedObject private var runningRegistry = LCRunningGuestRegistry.shared
@@ -174,6 +189,11 @@ struct LCAppGridCell: View {
                         .frame(width: 11, height: 11)
                         .overlay(Circle().stroke(Color(uiColor: UIColor.systemBackground), lineWidth: 2))
                         .offset(x: 4, y: -4)
+                }
+                if model.uiIsJITNeeded && !model.uiIs32bit {
+                    LCJITIconBadge()
+                        .frame(width: 62, height: 62, alignment: .bottomTrailing)
+                        .offset(x: 5, y: 5)
                 }
             }
             HStack(spacing: 3) {
@@ -226,6 +246,11 @@ struct LCAppListCard: View {
                         .frame(width: 11, height: 11)
                         .overlay(Circle().stroke(Color(uiColor: UIColor.systemBackground), lineWidth: 2))
                         .offset(x: 4, y: -4)
+                }
+                if model.uiIsJITNeeded && !model.uiIs32bit {
+                    LCJITIconBadge()
+                        .frame(width: 54, height: 54, alignment: .bottomTrailing)
+                        .offset(x: 5, y: 5)
                 }
             }
             VStack(alignment: .leading, spacing: 3) {
