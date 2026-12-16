@@ -73,11 +73,13 @@ public enum LCHeadlessSignInClient {
     public static func signIn(email: String,
                               password: String,
                               verificationCode: @escaping (String) async -> String?,
-                              twoFactorMethod: @escaping (String) async -> String?) async throws {
+                              twoFactorMethod: @escaping (String) async -> String?,
+                              progress: @escaping (String) -> Void = { _ in }) async throws {
         try await RefreshHandler.shared.startSignIn(email: email,
                                                     password: password,
                                                     verificationCode: verificationCode,
-                                                    twoFactorMethod: twoFactorMethod)
+                                                    twoFactorMethod: twoFactorMethod,
+                                                    progress: progress)
     }
 }
 
@@ -86,6 +88,7 @@ class RefreshHandler: NSObject, RefreshServer {
     var signInContinuation: UnsafeContinuation<(), any Error>? = nil
     var verificationCodeHandler: ((String) async -> String?)? = nil
     var twoFactorMethodHandler: ((String) async -> String?)? = nil
+    var signInProgressHandler: ((String) -> Void)? = nil
     let signInLock = NSLock()
     var launchContinuation: UnsafeContinuation<(), any Error>? = nil
     var progress: Progress? = nil
@@ -188,7 +191,10 @@ class RefreshHandler: NSObject, RefreshServer {
     func startSignIn(email: String,
                      password: String,
                      verificationCode: @escaping (String) async -> String?,
-                     twoFactorMethod: @escaping (String) async -> String?) async throws {
+                     twoFactorMethod: @escaping (String) async -> String?,
+                     progress: @escaping (String) -> Void = { _ in }) async throws {
+        signInProgressHandler = progress
+        progress("宿主：检查任务锁")
         // Custom v22: a stale continuation from a dead guest must not
         // block retry forever.
         if signInContinuation != nil, sideStorePid <= 0 || getpgid(sideStorePid) <= 0 {
@@ -197,13 +203,16 @@ class RefreshHandler: NSObject, RefreshServer {
         if c != nil || signInContinuation != nil {
             throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "已有刷新或登录任务在进行中"])
         }
+        progress("宿主：启动内嵌 SideStore 客人")
         try await ensureSideStoreLaunched()
+        progress("宿主：客人已启动，等待 XPC 通道")
         guard let client else {
             throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "内嵌 SideStore 未就绪，请打开内嵌 SideStore 登录"])
         }
         verificationCodeHandler = verificationCode
         twoFactorMethodHandler = twoFactorMethod
-        defer { verificationCodeHandler = nil; twoFactorMethodHandler = nil }
+        defer { verificationCodeHandler = nil; twoFactorMethodHandler = nil; signInProgressHandler = nil }
+        progress("宿主：XPC 通道就绪，发送登录请求")
         try await withUnsafeThrowingContinuation { (continuation: UnsafeContinuation<(), any Error>) in
             signInLock.lock()
             signInContinuation = continuation
@@ -237,7 +246,12 @@ class RefreshHandler: NSObject, RefreshServer {
         }
     }
 
+    func signInProgress(_ stage: String) {
+        signInProgressHandler?(stage)
+    }
+
     func requestVerificationCode(withPrompt prompt: String, reply: @escaping (String?) -> Void) {
+        signInProgressHandler?("宿主：收到验证码请求，准备弹窗")
         guard let verificationCodeHandler else {
             reply(nil)
             return
@@ -248,6 +262,7 @@ class RefreshHandler: NSObject, RefreshServer {
     }
 
     func requestTwoFactorMethod(withOptions optionsJSON: String, reply: @escaping (String?) -> Void) {
+        signInProgressHandler?("宿主：收到接收方式请求（v23 应已自动选择）")
         guard let twoFactorMethodHandler else {
             reply(nil)
             return
@@ -258,6 +273,7 @@ class RefreshHandler: NSObject, RefreshServer {
     }
 
     func sign(inFinished error: String?) {
+        signInProgressHandler?(error == nil ? "宿主：客人回报登录完成" : "宿主：客人回报登录失败")
         if let error {
             resumeSignIn(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: error]))
         } else {

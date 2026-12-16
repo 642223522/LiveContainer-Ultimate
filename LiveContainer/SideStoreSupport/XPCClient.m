@@ -25,6 +25,7 @@
                password:(NSString*)password
        verificationCode:(void (^)(NSString* prompt, void (^reply)(NSString* _Nullable code)))verificationCode
         twoFactorMethod:(void (^)(NSString* optionsJSON, void (^reply)(NSString* _Nullable choice)))twoFactorMethod
+               progress:(void (^)(NSString* stage))progress
              completion:(void (^)(NSString* _Nullable error))completion;
 @end
 
@@ -84,6 +85,7 @@ void installSideStoreHooks(void);
     if(!handler) {
         return;
     }
+    [handler.server signInProgress:@"客人：收到登录请求，解析无头入口"];
     Class facade = NSClassFromString(@"LCHeadlessSignIn");
     if(!facade) {
         [handler.server signInFinished:@"内嵌 SideStore 缺少无头登录入口，请打开内嵌 SideStore 登录"];
@@ -101,6 +103,9 @@ void installSideStoreHooks(void);
                    reply(choice);
                }];
            }
+                 progress:^(NSString* stage) {
+                     [handler.server signInProgress:stage];
+                 }
                  completion:^(NSString* _Nullable error) {
                      [handler.server signInFinished:error];
                  }];

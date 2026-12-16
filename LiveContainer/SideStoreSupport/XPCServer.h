@@ -17,6 +17,8 @@ __attribute__((swift_attr("@Sendable")))
 // Custom v22: 2FA delivery-method chooser (options JSON -> choice).
 - (void)requestTwoFactorMethodWithOptions:(NSString*)optionsJSON reply:(void (^)(NSString* _Nullable choice))reply;
 - (void)signInFinished:(NSString*)error;
+// Custom v23: headless sign-in stage diagnostics (guest -> host UI log).
+- (void)signInProgress:(NSString*)stage;
 - (void)onConnection:(NSXPCConnection*)connection;
 - (void)finishedLaunching;
 - (void)addNotificationRequest:(UNNotificationRequest*)request;

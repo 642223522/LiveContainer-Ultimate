@@ -560,6 +560,18 @@ final class LCIntegratedSigningModel: ObservableObject {
     // MARK: Headless login (custom v21)
 
     @Published var signingIn = false
+    /// Custom v23: timestamped headless-login stage log, shown in
+    /// the login section so a hang pinpoints the exact step.
+    @Published var loginLog: [String] = []
+
+    func appendLoginLog(_ stage: String) {
+        let time = Date().formatted(date: .omitted, time: .standard)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.loginLog.append("[\(time)] \(stage)")
+            if self.loginLog.count > 40 { self.loginLog.removeFirst(self.loginLog.count - 40) }
+        }
+    }
     @Published var verificationPrompt: String? = nil
     private var verificationContinuation: CheckedContinuation<String?, Never>? = nil
 
@@ -567,6 +579,8 @@ final class LCIntegratedSigningModel: ObservableObject {
         guard !signingIn else { return }
         signingIn = true
         defer { signingIn = false }
+        loginLog = []
+        appendLoginLog("宿主：开始无头登录")
         statusMessage = "正在登录…需要验证码时会弹窗"
         do {
             try await LCHeadlessSignInClient.signIn(email: email, password: password, verificationCode: { [weak self] prompt in
@@ -575,11 +589,15 @@ final class LCIntegratedSigningModel: ObservableObject {
             }, twoFactorMethod: { [weak self] optionsJSON in
                 guard let self else { return nil }
                 return await self.requestTwoFactorMethod(optionsJSON: optionsJSON)
+            }, progress: { [weak self] stage in
+                self?.appendLoginLog(stage)
             })
             UserDefaults.standard.set(false, forKey: Self.sessionExpiredKey)
+            appendLoginLog("宿主：登录成功")
             reload()
             statusMessage = "登录成功"
         } catch {
+            appendLoginLog("宿主：登录失败：\(error.localizedDescription)")
             statusMessage = "登录失败：\(error.localizedDescription)"
             reload()
         }
@@ -609,10 +627,36 @@ final class LCIntegratedSigningModel: ObservableObject {
                 resume(code.isEmpty ? nil : code)
             })
             guard let presenter = Self.topViewController() else {
+                self.appendLoginLog("宿主：找不到可呈现验证码弹窗的界面")
                 resume(nil)
                 return
             }
+            self.appendLoginLog("宿主：呈现验证码弹窗")
             presenter.present(alert, animated: true)
+            // Custom v23: verify presentation actually happened; a
+            // SwiftUI sheet hosting VC can silently swallow present().
+            // Retry once from the window root, then fail honestly.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard alert.presentingViewController == nil else {
+                    self?.appendLoginLog("宿主：验证码弹窗已显示，等待输码")
+                    return
+                }
+                self?.appendLoginLog("宿主：验证码弹窗未显示，改从根界面重试")
+                guard let root = Self.rootViewController(), root !== presenter else {
+                    self?.appendLoginLog("宿主：验证码弹窗呈现失败，请用内嵌 SideStore 登录")
+                    resume(nil)
+                    return
+                }
+                root.present(alert, animated: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                    if alert.presentingViewController == nil {
+                        self?.appendLoginLog("宿主：验证码弹窗呈现失败，请用内嵌 SideStore 登录")
+                        resume(nil)
+                    } else {
+                        self?.appendLoginLog("宿主：验证码弹窗已显示（根界面），等待输码")
+                    }
+                }
+            }
         }
     }
 
@@ -650,6 +694,13 @@ final class LCIntegratedSigningModel: ObservableObject {
             }
             presenter.present(sheet, animated: true)
         }
+    }
+
+    private static func rootViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = scenes.flatMap { $0.windows }.first { $0.isKeyWindow }
+            ?? scenes.flatMap { $0.windows }.first
+        return window?.rootViewController
     }
 
     private static func topViewController() -> UIViewController? {
@@ -730,6 +781,7 @@ struct LCIntegratedSigningView: View {
     @State private var loginEmail = ""
     @State private var loginPassword = ""
     @State private var verificationCode = ""
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         Form {
@@ -743,6 +795,14 @@ struct LCIntegratedSigningView: View {
         }
         .navigationTitle("签名")
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                model.reload()
+                if loginEmail.isEmpty, let email = model.accountEmail {
+                    loginEmail = email
+                }
+            }
+        }
         .onAppear {
             model.reload()
             if loginEmail.isEmpty, let email = model.accountEmail {
@@ -883,6 +943,15 @@ struct LCIntegratedSigningView: View {
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                 SecureField("密码", text: $loginPassword)
+                // Custom v23: guaranteed fresh-login path first —
+                // embedded Side UI always completes 2FA. Headless
+                // login stays as the experimental/diagnostic path.
+                Button {
+                    loginPassword = ""
+                    LCUtils.openSideStoreWithLoopbackCheck(autoRefreshAll: false)
+                } label: {
+                    Label("在内嵌 SideStore 登录（保底）", systemImage: "person.badge.key")
+                }
                 Button {
                     let email = loginEmail.trimmingCharacters(in: .whitespaces)
                     let password = loginPassword
@@ -890,12 +959,25 @@ struct LCIntegratedSigningView: View {
                     Task { await model.signIn(email: email, password: password) }
                 } label: {
                     HStack {
-                        Label(model.signingIn ? "登录中…" : "登录 Apple ID", systemImage: "person.badge.key")
+                        Label(model.signingIn ? "宿主内登录中…" : "宿主内登录（实验）", systemImage: "bolt.horizontal")
                         Spacer()
                         if model.signingIn { ProgressView() }
                     }
                 }
                 .disabled(model.signingIn || loginEmail.isEmpty || loginPassword.isEmpty)
+                if !model.loginLog.isEmpty {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("登录诊断")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                        ForEach(Array(model.loginLog.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
                 if model.loginState == .expired {
                     Button(role: .destructive) {
                         showSignOut = true
@@ -907,7 +989,7 @@ struct LCIntegratedSigningView: View {
         } header: {
             Text("宿主内登录")
         } footer: {
-            Text("直接驱动内嵌 SideStore 登录核心，不跳客人界面；与内嵌 SideStore 同一账号和证书池，不新建证书、不吊销现有证书。密码只在本机内传递，不记录。")
+            Text("全新登录请用保底按钮在内嵌 SideStore 界面完成；宿主内登录为实验路径，卡住时下方诊断日志会显示停在哪一步。与内嵌 SideStore 同一账号和证书池，不新建证书、不吊销现有证书。密码只在本机内传递，不记录。")
         }
     }
 

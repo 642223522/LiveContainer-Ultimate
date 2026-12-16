@@ -1,7 +1,7 @@
 diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthManager.swift
 --- a/SideStore/Core/Auth/AuthManager.swift
 +++ b/SideStore/Core/Auth/AuthManager.swift
-@@ -214,6 +214,213 @@
+@@ -214,6 +214,220 @@
          await self.viewContext.perform {
              self.viewContext.processPendingChanges()
              self.viewContext.refreshAllObjects()
@@ -24,20 +24,24 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +    private let password: String
 +    private let verificationCodeProvider: (String, @escaping (String?) -> Void) -> Void
 +    private let twoFactorMethodProvider: (String, @escaping (String?) -> Void) -> Void
++    private let progressProvider: (String) -> Void
 +    private var credentialsUsed = false
 +    private(set) var lastError: Error?
 +
 +    init(email: String,
 +         password: String,
 +         verificationCodeProvider: @escaping (String, @escaping (String?) -> Void) -> Void,
-+         twoFactorMethodProvider: @escaping (String, @escaping (String?) -> Void) -> Void) {
++         twoFactorMethodProvider: @escaping (String, @escaping (String?) -> Void) -> Void,
++         progressProvider: @escaping (String) -> Void) {
 +        self.email = email
 +        self.password = password
 +        self.verificationCodeProvider = verificationCodeProvider
 +        self.twoFactorMethodProvider = twoFactorMethodProvider
++        self.progressProvider = progressProvider
 +    }
 +
 +    func credentials() async throws -> (String, String) {
++        progressProvider(credentialsUsed ? "客人：登录核心再次索取凭据（上一轮失败）" : "客人：登录核心索取凭据，开始验证密码 / Anisette")
 +        // SignInOperation loops back here after a failed attempt.
 +        // Surface the real failure instead of retrying silently.
 +        if credentialsUsed {
@@ -50,43 +54,32 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +    func verificationCode(for request: TwoFactorRequest) async throws -> TwoFactorResponse {
 +        switch request {
 +        case .selectDeliveryMethod(let preferredMode, let phoneNumbers):
-+            // Custom v22: replicate embedded Side's chooser — host
-+            // presents how to receive the code, user picks, then the
-+            // code-entry prompt follows. Auto-picking trusted device
-+            // left fresh login hanging with no UI on device.
-+            var options: [[String: String]] = []
-+            options.append(["kind": "trustedDevice", "label": "发送到受信任设备"])
-+            for phone in phoneNumbers {
-+                options.append(["kind": "sms", "id": phone.id, "label": "短信发送到 \(phone.number)"])
-+                options.append(["kind": "voice", "id": phone.id, "label": "电话播报到 \(phone.number)"])
++            // Custom v23: Gnoix-style non-blocking selection. The
++            // blocking chooser bridged over XPC never presented on
++            // device for fresh login (v21/v22 hang). Auto-select the
++            // preferred mode; Apple pushes the code, host only
++            // prompts for entry. SMS/voice remain reachable via the
++            // embedded Side UI fallback.
++            progressProvider("客人：需要二次验证，自动选择接收方式（\(preferredMode)）")
++            if preferredMode == .sms, let first = phoneNumbers.first {
++                return .requestSMS(phoneID: first.id)
 +            }
-+            // Preferred mode first.
-+            let preferredKind = preferredMode == .trustedDevice ? "trustedDevice" : (preferredMode == .sms ? "sms" : "voice")
-+            options.sort { ($0["kind"] == preferredKind ? 0 : 1) < ($1["kind"] == preferredKind ? 0 : 1) }
-+            let json = (try? JSONSerialization.data(withJSONObject: options))
-+                .flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
-+            let choice: String? = await withCheckedContinuation { continuation in
-+                var resumed = false
-+                let resume: (String?) -> Void = { value in
-+                    if !resumed { resumed = true; continuation.resume(returning: value) }
-+                }
-+                DispatchQueue.main.asyncAfter(deadline: .now() + 120) { resume(nil) }
-+                twoFactorMethodProvider(json) { value in resume(value) }
++            if preferredMode == .voice, let first = phoneNumbers.first {
++                return .requestVoice(phoneID: first.id)
 +            }
-+            guard let choice else { return .cancel }
-+            if choice == "trustedDevice" { return .requestTrustedDevice }
-+            if choice.hasPrefix("sms:") { return .requestSMS(phoneID: String(choice.dropFirst(4))) }
-+            if choice.hasPrefix("voice:") { return .requestVoice(phoneID: String(choice.dropFirst(6))) }
-+            return .cancel
++            return .requestTrustedDevice
 +        case .trustedDevice:
++            progressProvider("客人：验证码已发送到受信任设备，等待宿主输码")
 +            return await prompt(promptText(request: request, fallback: "请输入发送到你 Apple 设备的 6 位验证码"))
 +        case .sms(let phoneNumbers, let activeID, _):
++            progressProvider("客人：短信验证码已发送，等待宿主输码")
 +            let number = phoneNumbers.first(where: { $0.id == activeID })?.number ?? ""
 +            let fallback = number.isEmpty
 +                ? "请输入短信发送的 6 位验证码"
 +                : "请输入短信发送到 \(number) 的 6 位验证码"
 +            return await prompt(promptText(request: request, fallback: fallback))
 +        case .voice(let phoneNumbers, let activeID, _):
++            progressProvider("客人：电话验证码已播报，等待宿主输码")
 +            let number = phoneNumbers.first(where: { $0.id == activeID })?.number ?? ""
 +            let fallback = number.isEmpty
 +                ? "请输入电话播报的 6 位验证码"
@@ -123,16 +116,22 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +
 +    func accountRepair(url: URL, message: String) async -> AccountRepairDecision {
 +        // Never silently skip account repair/terms headlessly.
++        progressProvider("客人：账号需要修复/同意条款，无头登录取消，请用内嵌 SideStore 登录")
 +        return .cancel
 +    }
 +
 +    func handleSignInResult(_ result: Result<(ALTAccount, ALTAppleAPISession), Error>) async {
-+        if case .failure(let error) = result {
++        switch result {
++        case .success:
++            progressProvider("客人：Apple ID 验证通过，处理团队/证书")
++        case .failure(let error):
++            progressProvider("客人：Apple ID 验证失败：\(error.localizedDescription)")
 +            lastError = error
 +        }
 +    }
 +
 +    func resolveTeam(_ teams: [ALTTeam]) async throws -> ALTTeam {
++        progressProvider("客人：选择开发团队（优先免费团队）")
 +        if let freeTeam = teams.first(where: { $0.type == .free }) {
 +            return freeTeam
 +        }
@@ -167,6 +166,7 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +    func complete() async {}
 +
 +    func warnOutdatedAnisetteServer() async throws -> Bool {
++        progressProvider("客人：Anisette 节点版本提示，继续使用所选节点")
 +        // The host user picked the node explicitly in the signing page.
 +        return true
 +    }
@@ -178,7 +178,9 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +                                    password: String,
 +                                    verificationCode: @escaping (String, @escaping (String?) -> Void) -> Void,
 +                                    twoFactorMethod: @escaping (String, @escaping (String?) -> Void) -> Void,
++                                    progress: @escaping (String) -> Void,
 +                                    completion: @escaping (String?) -> Void) {
++        progress("客人：无头登录入口已进入")
 +        let handler = LCHeadlessSignInHandler(
 +            email: email,
 +            password: password,
@@ -187,6 +189,9 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +            },
 +            twoFactorMethodProvider: { optionsJSON, reply in
 +                twoFactorMethod(optionsJSON, reply)
++            },
++            progressProvider: { stage in
++                progress(stage)
 +            }
 +        )
 +        Task {
@@ -205,7 +210,9 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +                    skipResign: true,
 +                    skipHowTos: true
 +                )
++                progress("客人：登录操作已启动（Anisette / SRP 验证）")
 +                let result = try await operation.execute()
++                progress("客人：登录操作完成")
 +                _ = result
 +                completion(nil)
 +            } catch {
