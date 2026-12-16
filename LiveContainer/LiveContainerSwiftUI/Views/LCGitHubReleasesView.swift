@@ -98,8 +98,8 @@ enum LCGitHubTokenStore {
     }
 }
 
-private struct GitHubRelease: Decodable, Identifiable {
-    struct Asset: Decodable, Identifiable {
+struct GitHubRelease: Codable, Identifiable {
+    struct Asset: Codable, Identifiable {
         let name: String
         let size: Int64
         let browserDownloadUrl: String
@@ -134,6 +134,25 @@ private struct GitHubRelease: Decodable, Identifiable {
             let lower = $0.name.lowercased()
             return lower.hasSuffix(".ipa") || lower.hasSuffix(".tipa")
         }
+    }
+
+    /// Custom v27: shared fetch (token-aware) for the releases page
+    /// and the store-home GitHub sections.
+    static func fetchReleases(repo: String) async throws -> [GitHubRelease] {
+        guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=20") else {
+            throw NSError(domain: "GitHub", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "仓库地址不对".loc])
+        }
+        var request = URLRequest(url: url)
+        LCGitHubTokenStore.apply(to: &request)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let hint = (http.statusCode == 403 || http.statusCode == 429)
+                ? "（GitHub 限流，在应用源管理的 GitHub 仓库源下面填令牌可提升配额）".loc : ""
+            throw NSError(domain: "GitHub", code: http.statusCode,
+                          userInfo: [NSLocalizedDescriptionKey: "GitHub API HTTP \(http.statusCode)\(hint)"])
+        }
+        return try JSONDecoder().decode([GitHubRelease].self, from: data)
     }
 }
 
@@ -338,22 +357,8 @@ struct LCGitHubReleasesView: View {
     private func load() async {
         isLoading = true
         errorMessage = nil
-        guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=20") else {
-            errorMessage = "仓库地址不对".loc
-            isLoading = false
-            return
-        }
-        var request = URLRequest(url: url)
-        LCGitHubTokenStore.apply(to: &request)
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                let hint = (http.statusCode == 403 || http.statusCode == 429)
-                    ? "（GitHub 限流，在应用源管理的 GitHub 仓库源下面填令牌可提升配额）".loc : ""
-                throw NSError(domain: "GitHub", code: http.statusCode,
-                              userInfo: [NSLocalizedDescriptionKey: "GitHub API HTTP \(http.statusCode)\(hint)"])
-            }
-            releases = try JSONDecoder().decode([GitHubRelease].self, from: data)
+            releases = try await GitHubRelease.fetchReleases(repo: repo)
         } catch {
             errorMessage = error.localizedDescription
         }

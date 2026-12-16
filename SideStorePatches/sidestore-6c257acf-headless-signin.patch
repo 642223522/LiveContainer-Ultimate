@@ -11,7 +11,7 @@ index c426783..9770454 100644
      
      private var portalProxy: DeveloperPortalProxyWithAuth {
          DeveloperPortalProxy.shared as! DeveloperPortalProxyWithAuth
-@@ -217,3 +219,226 @@ fileprivate extension DatabaseManager {
+@@ -217,3 +219,230 @@ fileprivate extension DatabaseManager {
          }
      }
  }
@@ -181,7 +181,11 @@ index c426783..9770454 100644
 +
 +@objc(LCHeadlessSignIn)
 +public final class LCHeadlessSignIn: NSObject {
-+    @objc public static func signIn(email: String,
++    // Custom v27: pin the ObjC selector explicitly. Device v26:
++    // class resolved but respondsToSelector failed — Swift's
++    // inferred selector did not match XPCClient's lookup.
++    @objc(signInWithEmail:password:verificationCode:twoFactorMethod:progress:completion:)
++    public static func signIn(email: String,
 +                                    password: String,
 +                                    verificationCode: @escaping (String, @escaping (String?) -> Void) -> Void,
 +                                    twoFactorMethod: @escaping (String, @escaping (String?) -> Void) -> Void,

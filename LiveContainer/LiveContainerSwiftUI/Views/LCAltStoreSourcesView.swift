@@ -206,12 +206,87 @@ final class AltStoreSourcesViewModel: ObservableObject {
         }
         githubRepos.append(repo)
         UserDefaults.standard.set(githubRepos, forKey: githubReposDefaultsKey)
+        Task { await refreshGitHubRepo(repo) }
         return nil
     }
 
     func removeGitHubRepo(_ repo: String) {
         githubRepos.removeAll { $0 == repo }
+        githubHome[repo] = nil
         UserDefaults.standard.set(githubRepos, forKey: githubReposDefaultsKey)
+    }
+
+    // Custom v27: GitHub repos on the store home. Latest release
+    // (with IPA assets) per repo, disk-cached like sources (v25):
+    // show cache immediately, refetch when missing or over an hour
+    // old; manual refresh always forces. Token-aware via
+    // GitHubRelease.fetchReleases (v26).
+    struct GitHubHomeItem {
+        var release: GitHubRelease?
+        var isLoading = false
+        var error: String?
+    }
+    @Published private(set) var githubHome: [String: GitHubHomeItem] = [:]
+    private let githubLastRefreshKey = "LCGitHubHomeLastRefresh"
+
+    func loadGitHubHomeIfNeeded() {
+        for repo in githubRepos where githubHome[repo] == nil {
+            if let cached = loadGitHubCache(repo: repo) {
+                githubHome[repo] = GitHubHomeItem(release: cached)
+            }
+        }
+        let last = UserDefaults.standard.object(forKey: githubLastRefreshKey) as? Date
+        let stale = last.map { Date().timeIntervalSince($0) > 3600 } ?? true
+        let missing = githubRepos.contains { githubHome[$0]?.release == nil }
+        if stale || missing {
+            Task { await refreshGitHubHome() }
+        }
+    }
+
+    func refreshGitHubHome() async {
+        for repo in githubRepos {
+            await refreshGitHubRepo(repo)
+        }
+        UserDefaults.standard.set(Date(), forKey: githubLastRefreshKey)
+    }
+
+    func refreshGitHubRepo(_ repo: String) async {
+        var item = githubHome[repo] ?? GitHubHomeItem()
+        item.isLoading = item.release == nil
+        item.error = nil
+        githubHome[repo] = item
+        do {
+            let releases = try await GitHubRelease.fetchReleases(repo: repo)
+            let latest = releases.first { !$0.ipaAssets.isEmpty } ?? releases.first
+            githubHome[repo] = GitHubHomeItem(release: latest)
+            if let latest, let data = try? JSONEncoder().encode(latest) {
+                storeGitHubCache(data, repo: repo)
+            }
+        } catch {
+            var failed = githubHome[repo] ?? GitHubHomeItem()
+            failed.isLoading = false
+            if failed.release == nil {
+                failed.error = error.localizedDescription
+            }
+            githubHome[repo] = failed
+        }
+    }
+
+    private func githubCacheURL(repo: String) -> URL? {
+        guard let dir = ensureCacheDirectory() else { return nil }
+        let name = repo.replacingOccurrences(of: "/", with: "_") + ".github.json"
+        return dir.appendingPathComponent(name)
+    }
+
+    private func loadGitHubCache(repo: String) -> GitHubRelease? {
+        guard let url = githubCacheURL(repo: repo),
+              let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(GitHubRelease.self, from: data)
+    }
+
+    private func storeGitHubCache(_ data: Data, repo: String) {
+        guard let url = githubCacheURL(repo: repo) else { return }
+        try? data.write(to: url, options: .atomic)
     }
 
     static func normalizeGitHubRepo(_ rawValue: String) -> String? {
@@ -285,13 +360,15 @@ final class AltStoreSourcesViewModel: ObservableObject {
     }
     
     func refreshAllSources() async {
-        guard !sources.isEmpty else {
+        if sources.isEmpty {
+            await refreshGitHubHome()
             return
         }
         isRefreshingAll = true
         for url in sources.map({ $0.url }) {
             await refreshSource(url: url)
         }
+        await refreshGitHubHome()
         isRefreshingAll = false
         lastRefreshDate = Date()
     }
@@ -709,6 +786,7 @@ struct LCSourcesView: View {
     @State private var expandedSources: Set<URL> = []
     @State private var isManagingSources = false
     @State private var selectedSourceURL: URL? = nil
+    @State private var selectedGitHubRepo: String? = nil
     @State private var githubRepoToOpen: String? = nil
 
     @EnvironmentObject private var sharedModel : SharedModel
@@ -717,16 +795,30 @@ struct LCSourcesView: View {
     @State private var isViewAppeared = false
 
     private var visibleSources: [AltStoreSourcesViewModel.SourceItem] {
-        viewModel.sources.filter { item in
+        // Custom v27: a selected GitHub repo chip shows only that
+        // repo's section, no AltStore sources.
+        guard selectedGitHubRepo == nil else { return [] }
+        return viewModel.sources.filter { item in
             viewModel.isEnabled(item)
                 && (selectedSourceURL == nil || selectedSourceURL == item.url)
         }
+    }
+
+    // Custom v27: GitHub repos shown on the store home (all of
+    // them on 全部源, just the picked one on its chip), filtered
+    // by the search query like source apps.
+    private var visibleGitHubRepos: [String] {
+        guard selectedSourceURL == nil else { return [] }
+        let repos = selectedGitHubRepo.flatMap { viewModel.githubRepos.contains($0) ? [$0] : nil } ?? viewModel.githubRepos
+        let query = searchContext.debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return repos }
+        return repos.filter { $0.lowercased().contains(query.lowercased()) }
     }
     
     var body: some View {
         NavigationView {
             Group {
-                if viewModel.sources.isEmpty {
+                if viewModel.sources.isEmpty && viewModel.githubRepos.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "link.badge.plus")
                             .font(.system(size: 48))
@@ -758,7 +850,18 @@ struct LCSourcesView: View {
                                 .animation(.easeInOut, value: apps.count)
                             }
                             
-                            if totalFilteredAppCount == 0 {
+                            // Custom v27: GitHub repo sections on home.
+                            ForEach(visibleGitHubRepos, id: \.self) { repo in
+                                LCGitHubHomeSectionView(
+                                    repo: repo,
+                                    item: viewModel.githubHome[repo],
+                                    onRefresh: { Task { await viewModel.refreshGitHubRepo(repo) } },
+                                    onOpen: { githubRepoToOpen = repo }
+                                )
+                                .padding(.horizontal)
+                            }
+
+                            if totalFilteredAppCount == 0 && visibleGitHubRepos.isEmpty {
                                 VStack(spacing: 8) {
                                     Text("lc.sources.section.noApps".loc)
                                         .foregroundStyle(.gray)
@@ -862,6 +965,7 @@ struct LCSourcesView: View {
 
         .onAppear {
             viewModel.loadSourcesIfNeeded()
+            viewModel.loadGitHubHomeIfNeeded()
             if !isViewAppeared {
                 isViewAppeared = true
                 if let initialDeepLink {
@@ -879,14 +983,25 @@ struct LCSourcesView: View {
     private var sourceChipsRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                LCCategoryChip(title: "全部源".loc, selected: selectedSourceURL == nil) {
+                LCCategoryChip(title: "全部源".loc,
+                               selected: selectedSourceURL == nil && selectedGitHubRepo == nil) {
                     selectedSourceURL = nil
+                    selectedGitHubRepo = nil
                 }
                 ForEach(viewModel.sources.filter { viewModel.isEnabled($0) }, id: \.id) { item in
                     LCCategoryChip(title: item.source?.name ?? item.displayName,
                                    selected: selectedSourceURL == item.url) {
+                        selectedGitHubRepo = nil
                         selectedSourceURL = selectedSourceURL == item.url ? nil : item.url
                         expandedSources.insert(item.id)
+                    }
+                }
+                // Custom v27: one chip per added GitHub repo.
+                ForEach(viewModel.githubRepos, id: \.self) { repo in
+                    LCCategoryChip(title: repo,
+                                   selected: selectedGitHubRepo == repo) {
+                        selectedSourceURL = nil
+                        selectedGitHubRepo = selectedGitHubRepo == repo ? nil : repo
                     }
                 }
                 Button {
@@ -2094,3 +2209,100 @@ private struct LCTranslationTaskModifier18: ViewModifier {
     }
 }
 #endif
+
+
+// Custom v27: one added GitHub repo as a store-home section —
+// latest release tag + IPA assets; tapping opens the existing
+// releases page (download -> install/export, release notes).
+private struct LCGitHubHomeSectionView: View {
+    let repo: String
+    let item: AltStoreSourcesViewModel.GitHubHomeItem?
+    let onRefresh: () -> Void
+    let onOpen: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                Button(action: onOpen) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "chevron.down")
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "chevron.left.forwardslash.chevron.right")
+                            .frame(width: 36, height: 36)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(Color(uiColor: UIColor.secondarySystemBackground)))
+                        Text(repo)
+                            .font(.system(.title2).bold())
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                if item?.isLoading == true {
+                    ProgressView()
+                } else {
+                    Menu {
+                        Button("lc.sources.refresh".loc, systemImage: "arrow.clockwise", action: onRefresh)
+                        Button("发行版".loc, systemImage: "shippingbox", action: onOpen)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .imageScale(.large)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+
+            if let release = item?.release {
+                Text(release.name?.isEmpty == false ? "\(release.tagName) · \(release.name!)" : release.tagName)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                if release.ipaAssets.isEmpty {
+                    Text("这个仓库的发行版里没有 IPA 安装包。".loc)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    VStack(spacing: 12) {
+                        ForEach(release.ipaAssets) { asset in
+                            Button(action: onOpen) {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "shippingbox")
+                                        .foregroundStyle(.secondary)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(asset.name)
+                                            .font(.system(size: 14))
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                        Text(ByteCountFormatter.string(fromByteCount: asset.size, countStyle: .file))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text("下载".loc)
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 6)
+                                        .background(Capsule().fill(Color.accentColor.opacity(0.15)))
+                                }
+                                .padding(12)
+                                .background(RoundedRectangle(cornerRadius: 16).fill(Color(uiColor: UIColor.secondarySystemBackground)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            } else if let error = item?.error {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button("lc.sources.refresh".loc, action: onRefresh)
+                        .font(.footnote)
+                }
+                .padding()
+                .background(RoundedRectangle(cornerRadius: 18).fill(Color(uiColor: UIColor.secondarySystemBackground)))
+            } else {
+                ProgressView("lc.sources.loading".loc)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+}
