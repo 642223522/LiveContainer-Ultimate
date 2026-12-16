@@ -1013,6 +1013,12 @@ private struct ManageSourcesSheet: View {
     @State private var githubError: String? = nil
     @State private var githubRepoToOpen: String? = nil
     @State private var addingRecommendedURL: String? = nil
+    // Custom v26: GitHub token setting.
+    @State private var githubTokenValue = ""
+    @State private var githubTokenSaved = LCGitHubTokenStore.token != nil
+    @State private var githubQuotaText: String? = nil
+    @State private var githubTokenBusy = false
+    @State private var githubTokenError: String? = nil
 
     /// Gnoix's recommended sources (verified live 2026-12-14), shown in
     /// 热门推荐 only — tap 添加 to subscribe. Flycast omitted (404 dead).
@@ -1030,8 +1036,133 @@ private struct ManageSourcesSheet: View {
     var body: some View {
         NavigationView {
             List {
+                // Custom v26: manual add + GitHub repo add on top.
                 Section {
-                    if viewModel.sources.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        TextField("https://example.com/source.json", text: $manualSourceValue)
+                            .textContentType(.URL)
+                            .keyboardType(.URL)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                            .focused($isManualFieldFocused)
+
+                        Button {
+                            attemptManualAdd()
+                        } label: {
+                            if isAddingManual {
+                                ProgressView()
+                                    .frame(maxWidth: .infinity)
+                            } else {
+                                Text("lc.sources.addSource".loc)
+                                    .frame(maxWidth: .infinity)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(manualSourceValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isAddingManual)
+                    }
+                    .padding(.vertical, 4)
+                } header: {
+                    Text("lc.sources.manage.manual".loc)
+                }
+
+                // Custom v10/v26: GitHub repository sources + token.
+                Section {
+                    VStack(alignment: .leading, spacing: 12) {
+                        TextField("owner/repo 或 GitHub 仓库链接".loc, text: $githubRepoValue)
+                            .textContentType(.URL)
+                            .keyboardType(.URL)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                        Button {
+                            githubError = viewModel.addGitHubRepo(from: githubRepoValue)
+                            if githubError == nil {
+                                githubRepoValue = ""
+                            }
+                        } label: {
+                            Text("添加 GitHub 仓库源".loc)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(githubRepoValue.trimmingCharacters(in: .whitespaces).isEmpty)
+                        if let githubError {
+                            Text(githubError)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                    .padding(.vertical, 4)
+
+                    // Custom v26: GitHub token (rate-limit quota).
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label("GitHub 令牌".loc, systemImage: "key")
+                                .bold()
+                            Spacer()
+                            Text(githubTokenSaved ? "已填写".loc : "未填写令牌".loc)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Text("不填令牌时，GitHub 按 IP 地址限流，每小时 60 次 API 请求，同一网络下的所有人共用这个配额。填了令牌后按你的账号算，每小时 5000 次。只读公开仓库的话，不勾选任何权限范围的令牌就够了。令牌只存在本机钥匙串。".loc)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Link(destination: URL(string: "https://github.com/settings/tokens/new?description=LiveContainer&scopes=")!) {
+                            Label("在 GitHub 上创建令牌".loc, systemImage: "safari")
+                                .font(.callout)
+                        }
+                        SecureField("ghp_…", text: $githubTokenValue)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                        HStack(spacing: 12) {
+                            Button {
+                                saveAndVerifyGitHubToken()
+                            } label: {
+                                if githubTokenBusy {
+                                    ProgressView()
+                                } else {
+                                    Text("保存并验证".loc)
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(githubTokenValue.trimmingCharacters(in: .whitespaces).isEmpty || githubTokenBusy)
+                            if githubTokenSaved {
+                                Button("清除令牌".loc, role: .destructive) {
+                                    LCGitHubTokenStore.delete()
+                                    githubTokenSaved = false
+                                    githubTokenValue = ""
+                                    githubQuotaText = nil
+                                    githubTokenError = nil
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                            Spacer()
+                            Button("查看当前配额".loc) {
+                                refreshGitHubQuota()
+                            }
+                            .font(.callout)
+                            .disabled(githubTokenBusy)
+                        }
+                        if let githubQuotaText {
+                            Text(githubQuotaText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let githubTokenError {
+                            Text(githubTokenError)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                } header: {
+                    Text("GitHub 仓库源".loc)
+                } footer: {
+                    Text("下载发行版里的 IPA，选安装进容器或导出保存。".loc)
+                }
+
+                // Custom v26: subscribed sources, GitHub repos included
+                // in the same list instead of the add section.
+                Section {
+                    if viewModel.sources.isEmpty && viewModel.githubRepos.isEmpty {
                         Text("lc.sources.empty".loc)
                             .foregroundStyle(.secondary)
                     } else {
@@ -1063,86 +1194,35 @@ private struct ManageSourcesSheet: View {
                                 }
                             }
                         }
+                        ForEach(viewModel.githubRepos, id: \.self) { repo in
+                            HStack(alignment: .top, spacing: 12) {
+                                Image(systemName: "chevron.left.forwardslash.chevron.right")
+                                    .frame(width: 36, height: 36)
+                                    .foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(repo)
+                                        .bold()
+                                    Text("GitHub 仓库源".loc)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("发行版".loc) {
+                                    githubRepoToOpen = repo
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    viewModel.removeGitHubRepo(repo)
+                                } label: {
+                                    Label("lc.sources.removeSource".loc, systemImage: "trash")
+                                }
+                            }
+                        }
                     }
                 } header: {
                     Text("lc.sources.manage.current".loc)
-                }
-                
-                Section {
-                    VStack(alignment: .leading, spacing: 12) {
-                        TextField("https://example.com/source.json", text: $manualSourceValue)
-                            .textContentType(.URL)
-                            .keyboardType(.URL)
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                            .focused($isManualFieldFocused)
-                        
-                        Button {
-                            attemptManualAdd()
-                        } label: {
-                            if isAddingManual {
-                                ProgressView()
-                                    .frame(maxWidth: .infinity)
-                            } else {
-                                Text("lc.sources.addSource".loc)
-                                    .frame(maxWidth: .infinity)
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(manualSourceValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isAddingManual)
-                    }
-                    .padding(.vertical, 4)
-                } header: {
-                    Text("lc.sources.manage.manual".loc)
-                }
-
-                // Custom v10: GitHub repository sources.
-                Section {
-                    ForEach(viewModel.githubRepos, id: \.self) { repo in
-                        HStack {
-                            Label(repo, systemImage: "chevron.left.forwardslash.chevron.right")
-                            Spacer()
-                            Button("发行版".loc) {
-                                githubRepoToOpen = repo
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                        .swipeActions(edge: .trailing) {
-                            Button(role: .destructive) {
-                                viewModel.removeGitHubRepo(repo)
-                            } label: {
-                                Label("lc.sources.removeSource".loc, systemImage: "trash")
-                            }
-                        }
-                    }
-                    VStack(alignment: .leading, spacing: 12) {
-                        TextField("owner/repo 或 GitHub 仓库链接".loc, text: $githubRepoValue)
-                            .textContentType(.URL)
-                            .keyboardType(.URL)
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                        Button {
-                            githubError = viewModel.addGitHubRepo(from: githubRepoValue)
-                            if githubError == nil {
-                                githubRepoValue = ""
-                            }
-                        } label: {
-                            Text("添加 GitHub 仓库源".loc)
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(githubRepoValue.trimmingCharacters(in: .whitespaces).isEmpty)
-                        if let githubError {
-                            Text(githubError)
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                } header: {
-                    Text("GitHub 仓库源".loc)
-                } footer: {
-                    Text("下载发行版里的 IPA，选安装进容器或导出保存。".loc)
                 }
 
                 // Custom v10: recommended sources, tap 添加 to subscribe.
@@ -1231,6 +1311,59 @@ private struct ManageSourcesSheet: View {
         return nil
     }
     
+    private func saveAndVerifyGitHubToken() {
+        let token = githubTokenValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty, !githubTokenBusy else { return }
+        githubTokenBusy = true
+        githubTokenError = nil
+        Task {
+            let previous = LCGitHubTokenStore.token
+            LCGitHubTokenStore.save(token)
+            do {
+                let quota = try await LCGitHubTokenStore.fetchQuota()
+                githubTokenSaved = true
+                githubTokenValue = ""
+                githubQuotaText = quotaDescription(quota)
+            } catch {
+                // Roll back so a bad token never replaces a working one.
+                if let previous {
+                    LCGitHubTokenStore.save(previous)
+                } else {
+                    LCGitHubTokenStore.delete()
+                }
+                githubTokenSaved = previous != nil
+                githubTokenError = "令牌验证失败：".loc + error.localizedDescription
+            }
+            githubTokenBusy = false
+        }
+    }
+
+    private func refreshGitHubQuota() {
+        guard !githubTokenBusy else { return }
+        githubTokenBusy = true
+        githubTokenError = nil
+        Task {
+            do {
+                let quota = try await LCGitHubTokenStore.fetchQuota()
+                githubQuotaText = quotaDescription(quota)
+            } catch {
+                githubTokenError = error.localizedDescription
+            }
+            githubTokenBusy = false
+        }
+    }
+
+    private func quotaDescription(_ quota: LCGitHubTokenStore.Quota) -> String {
+        var text = (githubTokenSaved ? "已填令牌，按账号配额。".loc : "未填令牌，当前用的是按 IP 的匿名配额。".loc)
+        text += "\n" + "本小时剩余：".loc + " \(quota.remaining) / \(quota.limit)"
+        if let reset = quota.reset {
+            let formatter = DateFormatter()
+            formatter.dateFormat = "HH:mm"
+            text += "\n" + "配额重置时间 ".loc + formatter.string(from: reset)
+        }
+        return text
+    }
+
     private func attemptManualAdd() {
         let trimmed = manualSourceValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isAddingManual else { return }

@@ -9,10 +9,93 @@
 
 import SwiftUI
 import UIKit
+import Security
 
 struct GitHubRepoSelection: Identifiable {
     let repo: String
     var id: String { repo }
+}
+
+/// Custom v26: optional GitHub personal access token. Without it the
+/// GitHub API rate-limits by IP (60/hour shared); with it the quota is
+/// per-account (5000/hour). Stored only in the device keychain, sent
+/// only as the Authorization header to api.github.com, never logged.
+enum LCGitHubTokenStore {
+    private static let service = "com.kdt.livecontainer.github-token"
+    private static let account = "github-pat"
+
+    static var token: String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data,
+              let value = String(data: data, encoding: .utf8),
+              !value.isEmpty else { return nil }
+        return value
+    }
+
+    @discardableResult
+    static func save(_ token: String) -> Bool {
+        delete()
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: Data(token.utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func delete() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    static func apply(to request: inout URLRequest) {
+        if let token {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+    }
+
+    struct Quota {
+        let remaining: Int
+        let limit: Int
+        let reset: Date?
+    }
+
+    /// GET /rate_limit (does not consume quota). Throws on HTTP error,
+    /// e.g. 401 for a bad token.
+    static func fetchQuota() async throws -> Quota {
+        var request = URLRequest(url: URL(string: "https://api.github.com/rate_limit")!)
+        apply(to: &request)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw NSError(domain: "GitHub", code: http.statusCode,
+                          userInfo: [NSLocalizedDescriptionKey: "GitHub API HTTP \(http.statusCode)"])
+        }
+        struct RateLimit: Decodable {
+            struct Core: Decodable { let limit: Int; let remaining: Int; let reset: TimeInterval }
+            struct Resources: Decodable { let core: Core }
+            let resources: Resources
+        }
+        let decoded = try JSONDecoder().decode(RateLimit.self, from: data)
+        let core = decoded.resources.core
+        return Quota(remaining: core.remaining, limit: core.limit,
+                     reset: Date(timeIntervalSince1970: core.reset))
+    }
 }
 
 private struct GitHubRelease: Decodable, Identifiable {
@@ -32,6 +115,8 @@ private struct GitHubRelease: Decodable, Identifiable {
     let tagName: String
     let name: String?
     let publishedAt: String?
+    let body: String?
+    let htmlUrl: String?
     let assets: [Asset]
     var id: String { tagName }
 
@@ -39,6 +124,8 @@ private struct GitHubRelease: Decodable, Identifiable {
         case tagName = "tag_name"
         case name
         case publishedAt = "published_at"
+        case body
+        case htmlUrl = "html_url"
         case assets
     }
 
@@ -131,6 +218,7 @@ struct LCGitHubReleasesView: View {
     @State private var downloadingAssetId: String? = nil
     @State private var downloadedFile: URL? = nil
     @State private var showInstallOrExport = false
+    @State private var detailRelease: GitHubRelease? = nil
 
     var body: some View {
         NavigationView {
@@ -163,7 +251,15 @@ struct LCGitHubReleasesView: View {
                                     assetRow(asset)
                                 }
                             } header: {
-                                Text(release.name?.isEmpty == false ? "\(release.tagName) · \(release.name!)" : release.tagName)
+                                HStack {
+                                    Text(release.name?.isEmpty == false ? "\(release.tagName) · \(release.name!)" : release.tagName)
+                                    Spacer()
+                                    Button("发行说明".loc) {
+                                        detailRelease = release
+                                    }
+                                    .font(.caption)
+                                    .textCase(nil)
+                                }
                             }
                         }
                     }
@@ -183,6 +279,12 @@ struct LCGitHubReleasesView: View {
         }
         .navigationViewStyle(StackNavigationViewStyle())
         .task { await load() }
+        .sheet(item: $detailRelease) { release in
+            GitHubReleaseDetailView(release: release) { asset in
+                detailRelease = nil
+                startDownload(asset)
+            }
+        }
         .confirmationDialog(
             "下载完成".loc,
             isPresented: $showInstallOrExport,
@@ -242,12 +344,14 @@ struct LCGitHubReleasesView: View {
             return
         }
         var request = URLRequest(url: url)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        LCGitHubTokenStore.apply(to: &request)
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                let hint = (http.statusCode == 403 || http.statusCode == 429)
+                    ? "（GitHub 限流，在应用源管理的 GitHub 仓库源下面填令牌可提升配额）".loc : ""
                 throw NSError(domain: "GitHub", code: http.statusCode,
-                              userInfo: [NSLocalizedDescriptionKey: "GitHub API HTTP \(http.statusCode)"])
+                              userInfo: [NSLocalizedDescriptionKey: "GitHub API HTTP \(http.statusCode)\(hint)"])
             }
             releases = try JSONDecoder().decode([GitHubRelease].self, from: data)
         } catch {
@@ -314,5 +418,83 @@ struct LCGitHubReleasesView: View {
             try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
         }
         downloadedFile = nil
+    }
+}
+
+
+/// Custom v26: full release notes for one GitHub release.
+private struct GitHubReleaseDetailView: View {
+    let release: GitHubRelease
+    let onDownload: (GitHubRelease.Asset) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(release.name?.isEmpty == false ? release.name! : release.tagName)
+                            .font(.title3).bold()
+                        HStack(spacing: 8) {
+                            Text(release.tagName)
+                            if let published = release.publishedAt {
+                                Text(String(published.prefix(10)))
+                            }
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    if let notes = release.body, !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(markdown(notes))
+                            .font(.system(size: 15))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Text("这个发行版没有说明。".loc)
+                            .foregroundStyle(.secondary)
+                    }
+                    if !release.ipaAssets.isEmpty {
+                        Divider()
+                        Text("安装包".loc).bold()
+                        ForEach(release.ipaAssets) { asset in
+                            HStack(spacing: 12) {
+                                Image(systemName: "shippingbox")
+                                    .foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(asset.name).font(.system(size: 14)).lineLimit(2)
+                                    Text(ByteCountFormatter.string(fromByteCount: asset.size, countStyle: .file))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("下载".loc) { onDownload(asset) }
+                                    .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                    if let html = release.htmlUrl, let url = URL(string: html) {
+                        Link("在 GitHub 打开".loc, destination: url)
+                            .font(.callout)
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle("发行说明".loc)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("lc.common.close".loc) { dismiss() }
+                }
+            }
+        }
+        .navigationViewStyle(StackNavigationViewStyle())
+    }
+
+    private func markdown(_ text: String) -> AttributedString {
+        if let attributed = try? AttributedString(
+            markdown: text,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
+            return attributed
+        }
+        return AttributedString(text)
     }
 }

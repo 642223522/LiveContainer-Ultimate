@@ -1,25 +1,25 @@
-diff --git a/SideStore/Core/Auth/LCHeadlessSignIn.swift b/SideStore/Core/Auth/LCHeadlessSignIn.swift
-new file mode 100644
-index 0000000..63b9dee
---- /dev/null
-+++ b/SideStore/Core/Auth/LCHeadlessSignIn.swift
-@@ -0,0 +1,234 @@
-+//
-+//  LCHeadlessSignIn.swift
-+//  SideStore
-+//
-+//  Custom v21/v25: LC headless sign-in facade in its own file
-+//  (v25 moved out of AuthManager.swift; v24 diagnostics showed
-+//  the entry call hanging before the facade's first progress
-+//  line when appended to AuthManager.swift).
-+//
+diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthManager.swift
+index c426783..9770454 100644
+--- a/SideStore/Core/Auth/AuthManager.swift
++++ b/SideStore/Core/Auth/AuthManager.swift
+@@ -13,6 +13,8 @@ import CoreData
+ 
+ public final class AuthManager: @unchecked Sendable {
+     public static let shared = AuthManager()
++    // Custom v26: retain headless facade class against dead-strip.
++    static let lcHeadlessSignInAnchor: AnyClass = LCHeadlessSignIn.self
+     
+     private var portalProxy: DeveloperPortalProxyWithAuth {
+         DeveloperPortalProxy.shared as! DeveloperPortalProxyWithAuth
+@@ -217,3 +219,226 @@ fileprivate extension DatabaseManager {
+         }
+     }
+ }
 +
-+import Foundation
-+import SideSign
-+import CoreData
-+
-+//
-+// Lets the LiveContainer host drive the embedded SideStore sign-in
++// Custom v21/v26: LC headless sign-in facade, appended to
++// AuthManager.swift (existing compiled file). v25 put it in its
++// own file and the class was not resolvable at runtime on
++// device (dead-stripped / not retained); keep it here.
 +// core without presenting guest UI. Same account/keychain/cert pool
 +// as the embedded SideStore UI; no parallel identity is created.
 +// Revocation always keeps existing certificates, resign is never

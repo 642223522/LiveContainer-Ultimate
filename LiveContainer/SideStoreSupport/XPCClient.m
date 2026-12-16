@@ -92,14 +92,19 @@ void installSideStoreHooks(void);
     // and the working headless refresh both run through the
     // guest's main runloop / app lifecycle, so invoke the
     // facade on the main queue like the UI path does. The
-    // facade itself now lives in its own file
-    // (LCHeadlessSignIn.swift) instead of appended to
-    // AuthManager.swift.
+    // facade lives appended to AuthManager.swift (v25's own
+    // file was not resolvable at runtime on device).
     dispatch_async(dispatch_get_main_queue(), ^{
     [handler.server signInProgress:@"客人：收到登录请求，解析无头入口"];
     Class facade = NSClassFromString(@"LCHeadlessSignIn");
     SEL entry = @selector(signInWithEmail:password:verificationCode:twoFactorMethod:progress:completion:);
-    if(!facade || ![facade respondsToSelector:entry]) {
+    if(!facade) {
+        [handler.server signInProgress:@"客人：无头入口类未找到（LCHeadlessSignIn）"];
+        [handler.server signInFinished:@"内嵌 SideStore 缺少无头登录入口，请打开内嵌 SideStore 登录"];
+        return;
+    }
+    if(![facade respondsToSelector:entry]) {
+        [handler.server signInProgress:@"客人：无头入口类在，但登录方法未找到"];
         [handler.server signInFinished:@"内嵌 SideStore 缺少无头登录入口，请打开内嵌 SideStore 登录"];
         return;
     }
