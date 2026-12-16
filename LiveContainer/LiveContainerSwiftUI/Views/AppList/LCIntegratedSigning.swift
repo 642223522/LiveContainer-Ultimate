@@ -569,10 +569,13 @@ final class LCIntegratedSigningModel: ObservableObject {
         defer { signingIn = false }
         statusMessage = "正在登录…需要验证码时会弹窗"
         do {
-            try await LCHeadlessSignInClient.signIn(email: email, password: password) { [weak self] prompt in
+            try await LCHeadlessSignInClient.signIn(email: email, password: password, verificationCode: { [weak self] prompt in
                 guard let self else { return nil }
                 return await self.requestVerificationCode(prompt: prompt)
-            }
+            }, twoFactorMethod: { [weak self] optionsJSON in
+                guard let self else { return nil }
+                return await self.requestTwoFactorMethod(optionsJSON: optionsJSON)
+            })
             UserDefaults.standard.set(false, forKey: Self.sessionExpiredKey)
             reload()
             statusMessage = "登录成功"
@@ -610,6 +613,42 @@ final class LCIntegratedSigningModel: ObservableObject {
                 return
             }
             presenter.present(alert, animated: true)
+        }
+    }
+
+    /// Custom v22: 2FA delivery-method chooser, replicating embedded
+    /// Side: pick how to receive the code, code entry follows.
+    private func requestTwoFactorMethod(optionsJSON: String) async -> String? {
+        struct Option: Decodable { var kind: String; var id: String?; var label: String }
+        let options = (try? JSONDecoder().decode([Option].self, from: Data(optionsJSON.utf8))) ?? []
+        guard !options.isEmpty else { return nil }
+        return await withCheckedContinuation { continuation in
+            var resumed = false
+            let resume: (String?) -> Void = { value in
+                if !resumed { resumed = true; continuation.resume(returning: value) }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 120) { resume(nil) }
+            let sheet = UIAlertController(title: "选择验证码接收方式", message: nil, preferredStyle: .actionSheet)
+            for option in options {
+                sheet.addAction(UIAlertAction(title: option.label, style: .default) { _ in
+                    if option.kind == "trustedDevice" {
+                        resume("trustedDevice")
+                    } else {
+                        resume("\(option.kind):\(option.id ?? "")")
+                    }
+                })
+            }
+            sheet.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in resume(nil) })
+            guard let presenter = Self.topViewController() else {
+                resume(nil)
+                return
+            }
+            if let popover = sheet.popoverPresentationController {
+                popover.sourceView = presenter.view
+                popover.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 1, height: 1)
+                popover.permittedArrowDirections = []
+            }
+            presenter.present(sheet, animated: true)
         }
     }
 

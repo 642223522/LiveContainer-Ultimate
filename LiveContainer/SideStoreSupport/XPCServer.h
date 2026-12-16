@@ -14,6 +14,8 @@ __attribute__((swift_attr("@Sendable")))
 - (void)finish:(NSString*)error;
 // Custom v21: headless sign-in callbacks (host prompts for 2FA code).
 - (void)requestVerificationCodeWithPrompt:(NSString*)prompt reply:(void (^)(NSString* _Nullable code))reply;
+// Custom v22: 2FA delivery-method chooser (options JSON -> choice).
+- (void)requestTwoFactorMethodWithOptions:(NSString*)optionsJSON reply:(void (^)(NSString* _Nullable choice))reply;
 - (void)signInFinished:(NSString*)error;
 - (void)onConnection:(NSXPCConnection*)connection;
 - (void)finishedLaunching;

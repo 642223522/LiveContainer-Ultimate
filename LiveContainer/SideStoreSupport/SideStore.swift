@@ -72,10 +72,12 @@ public struct RefreshAllAppsIntent: AppIntent, CustomIntentMigratedAppIntent, Pr
 public enum LCHeadlessSignInClient {
     public static func signIn(email: String,
                               password: String,
-                              verificationCode: @escaping (String) async -> String?) async throws {
+                              verificationCode: @escaping (String) async -> String?,
+                              twoFactorMethod: @escaping (String) async -> String?) async throws {
         try await RefreshHandler.shared.startSignIn(email: email,
                                                     password: password,
-                                                    verificationCode: verificationCode)
+                                                    verificationCode: verificationCode,
+                                                    twoFactorMethod: twoFactorMethod)
     }
 }
 
@@ -83,6 +85,7 @@ class RefreshHandler: NSObject, RefreshServer {
     var c: UnsafeContinuation<(), any Error>? = nil
     var signInContinuation: UnsafeContinuation<(), any Error>? = nil
     var verificationCodeHandler: ((String) async -> String?)? = nil
+    var twoFactorMethodHandler: ((String) async -> String?)? = nil
     let signInLock = NSLock()
     var launchContinuation: UnsafeContinuation<(), any Error>? = nil
     var progress: Progress? = nil
@@ -184,7 +187,8 @@ class RefreshHandler: NSObject, RefreshServer {
     // core. Password transits local XPC only; never logged here.
     func startSignIn(email: String,
                      password: String,
-                     verificationCode: @escaping (String) async -> String?) async throws {
+                     verificationCode: @escaping (String) async -> String?,
+                     twoFactorMethod: @escaping (String) async -> String?) async throws {
         // Custom v22: a stale continuation from a dead guest must not
         // block retry forever.
         if signInContinuation != nil, sideStorePid <= 0 || getpgid(sideStorePid) <= 0 {
@@ -198,7 +202,8 @@ class RefreshHandler: NSObject, RefreshServer {
             throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "内嵌 SideStore 未就绪，请打开内嵌 SideStore 登录"])
         }
         verificationCodeHandler = verificationCode
-        defer { verificationCodeHandler = nil }
+        twoFactorMethodHandler = twoFactorMethod
+        defer { verificationCodeHandler = nil; twoFactorMethodHandler = nil }
         try await withUnsafeThrowingContinuation { (continuation: UnsafeContinuation<(), any Error>) in
             signInLock.lock()
             signInContinuation = continuation
@@ -206,15 +211,15 @@ class RefreshHandler: NSObject, RefreshServer {
             // Store the continuation before dispatching so an
             // immediate failure reply cannot be lost.
             client.signIn(withEmail: email, password: password)
-            // Custom v22: hard 90s timeout. Fresh login needing 2FA
+            // Custom v22: hard 180s timeout (chooser + code entry included). Fresh login needing 2FA
             // hung forever on device (no prompt, no failure, lock
             // stuck). On timeout kill the guest so its operation
             // cannot wedge the next attempt, then release the lock.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 180) { [weak self] in
                 guard let self, self.signInContinuation != nil else { return }
                 self.ext?._kill(9)
                 self.sideStorePid = 0
-                self.resumeSignIn(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "登录超时（90 秒无响应），请重试；若仍失败，打开内嵌 SideStore 登录"]))
+                self.resumeSignIn(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "登录超时（180 秒无响应），请重试；若仍失败，打开内嵌 SideStore 登录"]))
             }
         }
     }
@@ -239,6 +244,16 @@ class RefreshHandler: NSObject, RefreshServer {
         }
         Task {
             reply(await verificationCodeHandler(prompt))
+        }
+    }
+
+    func requestTwoFactorMethod(withOptions optionsJSON: String, reply: @escaping (String?) -> Void) {
+        guard let twoFactorMethodHandler else {
+            reply(nil)
+            return
+        }
+        Task {
+            reply(await twoFactorMethodHandler(optionsJSON))
         }
     }
 

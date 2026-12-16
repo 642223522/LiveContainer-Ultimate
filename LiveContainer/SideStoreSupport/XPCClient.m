@@ -24,6 +24,7 @@
 + (void)signInWithEmail:(NSString*)email
                password:(NSString*)password
        verificationCode:(void (^)(NSString* prompt, void (^reply)(NSString* _Nullable code)))verificationCode
+        twoFactorMethod:(void (^)(NSString* optionsJSON, void (^reply)(NSString* _Nullable choice)))twoFactorMethod
              completion:(void (^)(NSString* _Nullable error))completion;
 @end
 
@@ -93,6 +94,11 @@ void installSideStoreHooks(void);
            verificationCode:^(NSString* prompt, void (^reply)(NSString* _Nullable code)) {
                [handler.server requestVerificationCodeWithPrompt:prompt reply:^(NSString* _Nullable code) {
                    reply(code);
+               }];
+           }
+           twoFactorMethod:^(NSString* optionsJSON, void (^reply)(NSString* _Nullable choice)) {
+               [handler.server requestTwoFactorMethodWithOptions:optionsJSON reply:^(NSString* _Nullable choice) {
+                   reply(choice);
                }];
            }
                  completion:^(NSString* _Nullable error) {

@@ -1,7 +1,7 @@
 diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthManager.swift
 --- a/SideStore/Core/Auth/AuthManager.swift
 +++ b/SideStore/Core/Auth/AuthManager.swift
-@@ -214,6 +214,186 @@
+@@ -214,6 +214,213 @@
          await self.viewContext.perform {
              self.viewContext.processPendingChanges()
              self.viewContext.refreshAllObjects()
@@ -23,15 +23,18 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +    private let email: String
 +    private let password: String
 +    private let verificationCodeProvider: (String, @escaping (String?) -> Void) -> Void
++    private let twoFactorMethodProvider: (String, @escaping (String?) -> Void) -> Void
 +    private var credentialsUsed = false
 +    private(set) var lastError: Error?
 +
 +    init(email: String,
 +         password: String,
-+         verificationCodeProvider: @escaping (String, @escaping (String?) -> Void) -> Void) {
++         verificationCodeProvider: @escaping (String, @escaping (String?) -> Void) -> Void,
++         twoFactorMethodProvider: @escaping (String, @escaping (String?) -> Void) -> Void) {
 +        self.email = email
 +        self.password = password
 +        self.verificationCodeProvider = verificationCodeProvider
++        self.twoFactorMethodProvider = twoFactorMethodProvider
 +    }
 +
 +    func credentials() async throws -> (String, String) {
@@ -47,14 +50,34 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +    func verificationCode(for request: TwoFactorRequest) async throws -> TwoFactorResponse {
 +        switch request {
 +        case .selectDeliveryMethod(let preferredMode, let phoneNumbers):
-+            switch preferredMode {
-+            case .trustedDevice:
-+                return .requestTrustedDevice
-+            case .sms:
-+                return .requestSMS(phoneID: phoneNumbers.first?.id ?? "")
-+            case .voice:
-+                return .requestVoice(phoneID: phoneNumbers.first?.id ?? "")
++            // Custom v22: replicate embedded Side's chooser — host
++            // presents how to receive the code, user picks, then the
++            // code-entry prompt follows. Auto-picking trusted device
++            // left fresh login hanging with no UI on device.
++            var options: [[String: String]] = []
++            options.append(["kind": "trustedDevice", "label": "发送到受信任设备"])
++            for phone in phoneNumbers {
++                options.append(["kind": "sms", "id": phone.id, "label": "短信发送到 \(phone.number)"])
++                options.append(["kind": "voice", "id": phone.id, "label": "电话播报到 \(phone.number)"])
 +            }
++            // Preferred mode first.
++            let preferredKind = preferredMode == .trustedDevice ? "trustedDevice" : (preferredMode == .sms ? "sms" : "voice")
++            options.sort { ($0["kind"] == preferredKind ? 0 : 1) < ($1["kind"] == preferredKind ? 0 : 1) }
++            let json = (try? JSONSerialization.data(withJSONObject: options))
++                .flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
++            let choice: String? = await withCheckedContinuation { continuation in
++                var resumed = false
++                let resume: (String?) -> Void = { value in
++                    if !resumed { resumed = true; continuation.resume(returning: value) }
++                }
++                DispatchQueue.main.asyncAfter(deadline: .now() + 120) { resume(nil) }
++                twoFactorMethodProvider(json) { value in resume(value) }
++            }
++            guard let choice else { return .cancel }
++            if choice == "trustedDevice" { return .requestTrustedDevice }
++            if choice.hasPrefix("sms:") { return .requestSMS(phoneID: String(choice.dropFirst(4))) }
++            if choice.hasPrefix("voice:") { return .requestVoice(phoneID: String(choice.dropFirst(6))) }
++            return .cancel
 +        case .trustedDevice:
 +            return await prompt(promptText(request: request, fallback: "请输入发送到你 Apple 设备的 6 位验证码"))
 +        case .sms(let phoneNumbers, let activeID, _):
@@ -154,12 +177,16 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +    @objc public static func signIn(email: String,
 +                                    password: String,
 +                                    verificationCode: @escaping (String, @escaping (String?) -> Void) -> Void,
++                                    twoFactorMethod: @escaping (String, @escaping (String?) -> Void) -> Void,
 +                                    completion: @escaping (String?) -> Void) {
 +        let handler = LCHeadlessSignInHandler(
 +            email: email,
 +            password: password,
 +            verificationCodeProvider: { prompt, reply in
 +                verificationCode(prompt, reply)
++            },
++            twoFactorMethodProvider: { optionsJSON, reply in
++                twoFactorMethod(optionsJSON, reply)
 +            }
 +        )
 +        Task {
