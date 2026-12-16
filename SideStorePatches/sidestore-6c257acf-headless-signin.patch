@@ -1,16 +1,23 @@
-diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthManager.swift
---- a/SideStore/Core/Auth/AuthManager.swift
-+++ b/SideStore/Core/Auth/AuthManager.swift
-@@ -214,6 +214,225 @@
-         await self.viewContext.perform {
-             self.viewContext.processPendingChanges()
-             self.viewContext.refreshAllObjects()
-         }
-     }
- }
+diff --git a/SideStore/Core/Auth/LCHeadlessSignIn.swift b/SideStore/Core/Auth/LCHeadlessSignIn.swift
+new file mode 100644
+index 0000000..63b9dee
+--- /dev/null
++++ b/SideStore/Core/Auth/LCHeadlessSignIn.swift
+@@ -0,0 +1,234 @@
++//
++//  LCHeadlessSignIn.swift
++//  SideStore
++//
++//  Custom v21/v25: LC headless sign-in facade in its own file
++//  (v25 moved out of AuthManager.swift; v24 diagnostics showed
++//  the entry call hanging before the facade's first progress
++//  line when appended to AuthManager.swift).
++//
 +
++import Foundation
++import SideSign
++import CoreData
 +
-+// MARK: - LC headless sign-in facade (custom v21)
 +//
 +// Lets the LiveContainer host drive the embedded SideStore sign-in
 +// core without presenting guest UI. Same account/keychain/cert pool
@@ -180,7 +187,11 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +                                    twoFactorMethod: @escaping (String, @escaping (String?) -> Void) -> Void,
 +                                    progress: @escaping (String) -> Void,
 +                                    completion: @escaping (String?) -> Void) {
-+        progress("客人：无头登录入口已进入")
++        // Custom v25: report entry asynchronously so a wedged
++        // XPC progress send cannot block the entry itself.
++        DispatchQueue.global(qos: .userInitiated).async {
++            progress("客人：无头登录入口已进入")
++        }
 +        let handler = LCHeadlessSignInHandler(
 +            email: email,
 +            password: password,

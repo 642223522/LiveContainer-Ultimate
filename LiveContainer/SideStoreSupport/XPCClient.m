@@ -85,20 +85,25 @@ void installSideStoreHooks(void);
     if(!handler) {
         return;
     }
-    // Custom v24: v23 diagnostics showed the hang sits between
-    // "解析无头入口" and the facade's first progress line, i.e. in
-    // class resolution / Swift entry dispatch on the XPC queue
-    // thread. Move the whole invocation off the XPC queue so a
-    // wedged entry cannot block the connection, and bracket each
-    // sub-step with progress so any residual hang localizes.
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    // Custom v25: v24 diagnostics showed the facade class
+    // resolves but the entry call hangs before its first
+    // progress line, on both reused and fresh guests, when
+    // invoked from a global queue. SideStore's own sign-in UI
+    // and the working headless refresh both run through the
+    // guest's main runloop / app lifecycle, so invoke the
+    // facade on the main queue like the UI path does. The
+    // facade itself now lives in its own file
+    // (LCHeadlessSignIn.swift) instead of appended to
+    // AuthManager.swift.
+    dispatch_async(dispatch_get_main_queue(), ^{
     [handler.server signInProgress:@"客人：收到登录请求，解析无头入口"];
     Class facade = NSClassFromString(@"LCHeadlessSignIn");
-    if(!facade) {
+    SEL entry = @selector(signInWithEmail:password:verificationCode:twoFactorMethod:progress:completion:);
+    if(!facade || ![facade respondsToSelector:entry]) {
         [handler.server signInFinished:@"内嵌 SideStore 缺少无头登录入口，请打开内嵌 SideStore 登录"];
         return;
     }
-    [handler.server signInProgress:@"客人：无头入口类已解析，调用登录入口"];
+    [handler.server signInProgress:@"客人：无头入口类已解析，主线程调用登录入口"];
     [facade signInWithEmail:email
                    password:password
            verificationCode:^(NSString* prompt, void (^reply)(NSString* _Nullable code)) {

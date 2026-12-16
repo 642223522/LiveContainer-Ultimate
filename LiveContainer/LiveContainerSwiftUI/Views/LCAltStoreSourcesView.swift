@@ -135,6 +135,9 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
 
 @MainActor
 final class AltStoreSourcesViewModel: ObservableObject {
+    // Custom v25: shared instance so reopening the store sheet
+    // reuses loaded sources instead of refetching everything.
+    static let shared = AltStoreSourcesViewModel()
     struct SourceItem: Identifiable, Hashable {
         let id: URL
         let url: URL
@@ -233,12 +236,26 @@ final class AltStoreSourcesViewModel: ObservableObject {
     private let cacheDirectoryName = "AltStoreSourceCache"
     private var hasLoadedSources = false
     
+    // Custom v25: stale-while-revalidate. Show disk cache
+    // immediately; only refetch on open when a source has no
+    // cache or the last refresh is over an hour old. Manual
+    // refresh buttons always force a refetch.
+    private let lastRefreshDefaultsKey = "LCAltStoreSourcesLastRefresh"
+    private var lastRefreshDate: Date? {
+        get { UserDefaults.standard.object(forKey: lastRefreshDefaultsKey) as? Date }
+        set { UserDefaults.standard.set(newValue, forKey: lastRefreshDefaultsKey) }
+    }
+
     func loadSourcesIfNeeded() {
         guard !hasLoadedSources else { return }
         hasLoadedSources = true
         loadStoredSources()
-        Task {
-            await refreshAllSources()
+        let missingCache = sources.contains { $0.source == nil }
+        let stale = lastRefreshDate.map { Date().timeIntervalSince($0) > 3600 } ?? true
+        if missingCache || stale {
+            Task {
+                await refreshAllSources()
+            }
         }
     }
     
@@ -276,13 +293,16 @@ final class AltStoreSourcesViewModel: ObservableObject {
             await refreshSource(url: url)
         }
         isRefreshingAll = false
+        lastRefreshDate = Date()
     }
     
     private func refreshSource(url: URL) async {
         guard let index = sources.firstIndex(where: { $0.url == url }) else {
             return
         }
-        sources[index].isLoading = true
+        // Custom v25: no loading flash when cached content is
+        // already on screen; refresh silently behind it.
+        sources[index].isLoading = sources[index].source == nil
         sources[index].error = nil
         let previousData = cachedData(for: url)
         do {
@@ -299,7 +319,9 @@ final class AltStoreSourcesViewModel: ObservableObject {
             storeCache(data, for: url)
         } catch {
             if let sourceIndex = sources.firstIndex(where: { $0.url == url }) {
-                sources[sourceIndex].error = error.localizedDescription
+                if sources[sourceIndex].source == nil {
+                    sources[sourceIndex].error = error.localizedDescription
+                }
                 sources[sourceIndex].isLoading = false
             }
         }
@@ -680,7 +702,7 @@ struct LCSourcesView: View {
     var showsCloseButton = false
     var initialDeepLink: URL? = nil
 
-    @StateObject private var viewModel = AltStoreSourcesViewModel()
+    @ObservedObject private var viewModel = AltStoreSourcesViewModel.shared
     @State private var errorMessage: String?
     @State private var sourcePendingRemoval: AltStoreSourcesViewModel.SourceItem?
     @ObservedObject public var searchContext: SearchContext = SearchContext()
@@ -1428,23 +1450,80 @@ private struct LCSourceAppBanner: View {
     }
 }
 
+// Custom v25: memory + disk cached remote image. AsyncImage
+// refetched icons/screenshots on every store entry.
+private final class LCCachedImageStore {
+    static let shared = LCCachedImageStore()
+    private let memory = NSCache<NSString, UIImage>()
+    private let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.requestCachePolicy = .returnCacheDataElseLoad
+        config.urlCache = URLCache(memoryCapacity: 32 * 1024 * 1024,
+                                   diskCapacity: 256 * 1024 * 1024)
+        return URLSession(configuration: config)
+    }()
+
+    private func diskURL(for url: URL) -> URL? {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let dir = caches.appendingPathComponent("AltStoreIconCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let hex = SHA256.hash(data: Data(url.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
+        return dir.appendingPathComponent(hex)
+    }
+
+    func cachedImage(for url: URL) -> UIImage? {
+        if let image = memory.object(forKey: url.absoluteString as NSString) {
+            return image
+        }
+        if let file = diskURL(for: url), let data = try? Data(contentsOf: file),
+           let image = UIImage(data: data) {
+            memory.setObject(image, forKey: url.absoluteString as NSString)
+            return image
+        }
+        return nil
+    }
+
+    func load(_ url: URL) async -> UIImage? {
+        if let image = cachedImage(for: url) { return image }
+        guard let (data, _) = try? await session.data(from: url),
+              let image = UIImage(data: data) else { return nil }
+        memory.setObject(image, forKey: url.absoluteString as NSString)
+        if let file = diskURL(for: url) {
+            try? data.write(to: file, options: .atomic)
+        }
+        return image
+    }
+}
+
+private struct LCCachedRemoteImage<Placeholder: View>: View {
+    let url: URL
+    let contentMode: ContentMode
+    @ViewBuilder let placeholder: () -> Placeholder
+    @State private var image: UIImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image).resizable().aspectRatio(contentMode: contentMode)
+            } else {
+                placeholder()
+            }
+        }
+        .task(id: url) {
+            image = LCCachedImageStore.shared.cachedImage(for: url)
+            if image == nil {
+                image = await LCCachedImageStore.shared.load(url)
+            }
+        }
+    }
+}
+
 private struct SourceIconView: View {
     let url: URL?
-    
+
     var body: some View {
         if let url {
-            AsyncImage(url: url) { phase in
-                switch phase {
-                case .empty:
-                    placeholder
-                case .success(let image):
-                    image.resizable().scaledToFill()
-                case .failure:
-                    placeholder
-                @unknown default:
-                    placeholder
-                }
-            }
+            LCCachedRemoteImage(url: url, contentMode: .fill) { placeholder }
         } else {
             placeholder
         }
@@ -1503,13 +1582,9 @@ private struct LCSourceAppDetailView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 12) {
                                 ForEach(app.screenshots, id: \.self) { url in
-                                    AsyncImage(url: url) { phase in
-                                        if let image = phase.image {
-                                            image.resizable().scaledToFit()
-                                        } else {
-                                            RoundedRectangle(cornerRadius: 12)
-                                                .fill(Color(uiColor: UIColor.secondarySystemBackground))
-                                        }
+                                    LCCachedRemoteImage(url: url, contentMode: .fit) {
+                                        RoundedRectangle(cornerRadius: 12)
+                                            .fill(Color(uiColor: UIColor.secondarySystemBackground))
                                     }
                                     .frame(height: 320)
                                     .clipShape(RoundedRectangle(cornerRadius: 12))
