@@ -173,6 +173,15 @@ struct LCAnisetteServerItem: Codable, Identifiable, Hashable {
 final class LCIntegratedSigningModel: ObservableObject {
     @Published var accountEmail: String? = nil
     @Published var accountKnown = false
+    // Custom v22: logged-in state. Session validity cannot be probed
+    // cheaply, so combine shared-store signals (email + adi.pb +
+    // Xcode token) with last login/refresh outcome persisted in host
+    // defaults: a "session has expired" refresh flips to expired so
+    // the login form returns instead of locking the user out.
+    enum LoginState { case loggedOut, loggedIn, expired }
+    @Published var loginState: LoginState = .loggedOut
+    @Published var hasSessionToken = false
+    static let sessionExpiredKey = "lcSigningSessionExpired"
     @Published var hasCertificate = false
     @Published var hasAdiPb = false
     @Published var pairingExists = false
@@ -231,6 +240,15 @@ final class LCIntegratedSigningModel: ObservableObject {
         profile = LCSigningProfileInfo.load()
         accountEmail = LCSideSharedStore.keychainString(account: "appleIDEmailAddress")
         accountKnown = accountEmail != nil
+        hasSessionToken = LCSideSharedStore.keychainExists(account: "appleIDXcodeToken")
+        let expiredFlag = UserDefaults.standard.bool(forKey: Self.sessionExpiredKey)
+        if accountEmail == nil {
+            loginState = .loggedOut
+        } else if expiredFlag || !LCSideSharedStore.keychainExists(account: "adiPb") || !hasSessionToken {
+            loginState = .expired
+        } else {
+            loginState = .loggedIn
+        }
         hasCertificate = LCSideSharedStore.keychainExists(account: "signingCertificate")
         hasAdiPb = LCSideSharedStore.keychainExists(account: "adiPb")
         // Custom v21 fix: current SideStore stores pairing files in
@@ -482,6 +500,7 @@ final class LCIntegratedSigningModel: ObservableObject {
         LCSideSharedStore.keychainDelete(account: "appleIDPassword")
         LCSideSharedStore.keychainDelete(account: "appleIDAdsid")
         LCSideSharedStore.keychainDelete(account: "appleIDXcodeToken")
+        UserDefaults.standard.set(false, forKey: Self.sessionExpiredKey)
         LCSideSharedStore.updateDefaults { $0["keepAnisetteHeadersAfterLogout"] = keepHeaders }
         if !keepHeaders {
             clearOverride()
@@ -554,8 +573,9 @@ final class LCIntegratedSigningModel: ObservableObject {
                 guard let self else { return nil }
                 return await self.requestVerificationCode(prompt: prompt)
             }
-            statusMessage = "登录成功，与内嵌 SideStore 同一账号"
+            UserDefaults.standard.set(false, forKey: Self.sessionExpiredKey)
             reload()
+            statusMessage = "登录成功"
         } catch {
             statusMessage = "登录失败：\(error.localizedDescription)"
             reload()
@@ -575,6 +595,20 @@ final class LCIntegratedSigningModel: ObservableObject {
         verificationContinuation = nil
     }
 
+    /// Custom v22: sign out exactly as embedded Side / reset adi.pb
+    /// does — drop adiPb + account credentials, keep certificate and
+    /// header overrides. UI returns to the login form.
+    func signOut() {
+        LCSideSharedStore.keychainDelete(account: "adiPb")
+        LCSideSharedStore.keychainDelete(account: "appleIDEmailAddress")
+        LCSideSharedStore.keychainDelete(account: "appleIDPassword")
+        LCSideSharedStore.keychainDelete(account: "appleIDAdsid")
+        LCSideSharedStore.keychainDelete(account: "appleIDXcodeToken")
+        UserDefaults.standard.set(false, forKey: Self.sessionExpiredKey)
+        reload()
+        statusMessage = "已退出登录，证书保留"
+    }
+
     // MARK: Refresh (existing headless intent; shortcut flow untouched)
 
     func refreshAll() async {
@@ -591,10 +625,19 @@ final class LCIntegratedSigningModel: ObservableObject {
             do {
                 _ = try await intent.perform()
                 refreshProgress = 1
-                statusMessage = "刷新完成"
+                UserDefaults.standard.set(false, forKey: Self.sessionExpiredKey)
                 reload()
+                statusMessage = "刷新完成"
             } catch {
-                statusMessage = "刷新失败：\(error.localizedDescription)"
+                let text = error.localizedDescription
+                if text.localizedCaseInsensitiveContains("session has expired")
+                    || text.localizedCaseInsensitiveContains("please log in") {
+                    UserDefaults.standard.set(true, forKey: Self.sessionExpiredKey)
+                    reload()
+                    statusMessage = "会话已过期，请在上方重新登录"
+                } else {
+                    statusMessage = "刷新失败：\(text)"
+                }
             }
         } else {
             statusMessage = "当前系统版本不支持无头刷新，请打开内嵌 SideStore 刷新"
@@ -607,6 +650,7 @@ final class LCIntegratedSigningModel: ObservableObject {
 struct LCIntegratedSigningView: View {
     @StateObject private var model = LCIntegratedSigningModel()
     @State private var showResetAdi = false
+    @State private var showSignOut = false
     @State private var keepHeadersOnReset = true
     @State private var showOverrideEditor = false
     @State private var loginEmail = ""
@@ -665,6 +709,15 @@ struct LCIntegratedSigningView: View {
         } message: {
             Text(model.verificationPrompt ?? "")
         }
+        .alert("退出登录？", isPresented: $showSignOut) {
+            Button("退出登录", role: .destructive) {
+                loginPassword = ""
+                model.signOut()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("会清除当前 Apple ID 登录会话（与内嵌 SideStore 同步退出），签名证书和覆盖项保留。")
+        }
         .alert(isPresented: $showResetAdi) {
             Alert(
                 title: Text("重置 adi.pb？"),
@@ -717,32 +770,66 @@ struct LCIntegratedSigningView: View {
     }
 
     private var accountSubtitle: String {
-        if model.accountKnown {
+        switch model.loginState {
+        case .loggedIn:
             return "已登录（与内嵌 SideStore 同一账号）"
+        case .expired:
+            return "会话已过期，请在下方重新登录"
+        case .loggedOut:
+            return "可在下方宿主内登录，或打开内嵌 SideStore 登录"
         }
-        return "可在下方宿主内登录，或打开内嵌 SideStore 登录"
     }
 
     private var loginSection: some View {
         Section {
-            TextField("Apple ID 邮箱", text: $loginEmail)
-                .keyboardType(.emailAddress)
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
-            SecureField("密码", text: $loginPassword)
-            Button {
-                let email = loginEmail.trimmingCharacters(in: .whitespaces)
-                let password = loginPassword
-                loginPassword = ""
-                Task { await model.signIn(email: email, password: password) }
-            } label: {
+            if model.loginState == .loggedIn {
+                // Custom v22: logged in — email read-only, no password
+                // field, button becomes 退出登录.
                 HStack {
-                    Label(model.signingIn ? "登录中…" : "登录 Apple ID", systemImage: "person.badge.key")
+                    Label(model.accountEmail ?? "", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.primary)
                     Spacer()
-                    if model.signingIn { ProgressView() }
+                    Text("已登录")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+                Button(role: .destructive) {
+                    showSignOut = true
+                } label: {
+                    Label("退出登录", systemImage: "rectangle.portrait.and.arrow.right")
+                }
+            } else {
+                if model.loginState == .expired {
+                    Label("会话已过期，重新登录即可刷新", systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                TextField("Apple ID 邮箱", text: $loginEmail)
+                    .keyboardType(.emailAddress)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                SecureField("密码", text: $loginPassword)
+                Button {
+                    let email = loginEmail.trimmingCharacters(in: .whitespaces)
+                    let password = loginPassword
+                    loginPassword = ""
+                    Task { await model.signIn(email: email, password: password) }
+                } label: {
+                    HStack {
+                        Label(model.signingIn ? "登录中…" : "登录 Apple ID", systemImage: "person.badge.key")
+                        Spacer()
+                        if model.signingIn { ProgressView() }
+                    }
+                }
+                .disabled(model.signingIn || loginEmail.isEmpty || loginPassword.isEmpty)
+                if model.loginState == .expired {
+                    Button(role: .destructive) {
+                        showSignOut = true
+                    } label: {
+                        Label("退出登录", systemImage: "rectangle.portrait.and.arrow.right")
+                    }
                 }
             }
-            .disabled(model.signingIn || loginEmail.isEmpty || loginPassword.isEmpty)
         } header: {
             Text("宿主内登录")
         } footer: {
