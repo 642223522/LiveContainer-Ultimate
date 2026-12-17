@@ -2264,8 +2264,6 @@ enum LCCertSignDebStore {
             algorithm = COMPRESSION_ZLIB
         } else if memberName.hasSuffix(".xz") || memberName.hasSuffix(".lzma") {
             algorithm = COMPRESSION_LZMA
-        } else if memberName.hasSuffix(".bz2") {
-            algorithm = COMPRESSION_BZ2
         } else {
             throw NSError(domain: "LCCertSignDeb", code: 4,
                           userInfo: [NSLocalizedDescriptionKey: "不支持的 deb 压缩格式：\(memberName)"])
