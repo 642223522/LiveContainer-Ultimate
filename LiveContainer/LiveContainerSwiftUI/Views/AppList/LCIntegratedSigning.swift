@@ -1064,27 +1064,31 @@ struct LCIntegratedSigningView: View {
                 set: { model.setRotation($0) }
             ))
             .disabled(model.onDeviceAnisette)
-            ForEach(model.servers) { server in
-                Button {
-                    model.selectServer(server.address)
-                } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(server.name).foregroundStyle(.primary)
-                            Text(server.address)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer()
+            Menu {
+                ForEach(model.servers) { server in
+                    Button {
+                        model.selectServer(server.address)
+                    } label: {
                         if server.address == model.currentServerURL {
-                            Image(systemName: "checkmark")
-                                .foregroundStyle(.blue)
+                            Label("\(server.name)\n\(server.address)", systemImage: "checkmark")
+                        } else {
+                            Text("\(server.name)\n\(server.address)")
                         }
                     }
                 }
-                .disabled(model.onDeviceAnisette)
+            } label: {
+                HStack {
+                    Text("节点").foregroundStyle(.primary)
+                    Spacer()
+                    Text(model.servers.first(where: { $0.address == model.currentServerURL })?.name ?? model.currentServerURL)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
+            .disabled(model.onDeviceAnisette)
             Button {
                 Task { await model.fetchServerCatalog() }
             } label: {
