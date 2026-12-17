@@ -1,7 +1,7 @@
 diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthManager.swift
 --- a/SideStore/Core/Auth/AuthManager.swift
 +++ b/SideStore/Core/Auth/AuthManager.swift
-@@ -570,9 +570,413 @@
+@@ -570,9 +570,428 @@
              DispatchQueue.global(qos: .utility).async {
                  while !group.progress.isFinished && !group.progress.isCancelled {
                      Thread.sleep(forTimeInterval: 1)
@@ -121,8 +121,21 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +            if action == "installDesktop" {
 +                progress("安装到桌面…（需要回环 VPN 在线）")
 +                try await ensureMinimuxerReady()
-+                try await sendAppBundleAfc(finalBundleID, at: appURL)
-+                try await installAppBundle(finalBundleID, appName: appURL.lastPathComponent)
++                // Custom v34: send the signed IPA itself (the
++                // preferResignedIPA path). The app-bundle path
++                // staged under a name installAppBundle then
++                // tried to remove as /PublicStaging/<ipa name>,
++                // failing on device.
++                let ipaBytes: Data
++                if alreadySigned {
++                    ipaBytes = try Data(contentsOf: ipaURL, options: .mappedIfSafe)
++                } else {
++                    let zipped = try fm.zipAppBundle(at: appURL, compressionLevel: .none)
++                    defer { try? fm.removeItem(at: zipped) }
++                    ipaBytes = try Data(contentsOf: zipped, options: .mappedIfSafe)
++                }
++                try await sendIpaAfc(finalBundleID, ipaBytes)
++                try await installIPA(finalBundleID)
 +                return lcCertSignJSON(["ok": true, "bundleID": finalBundleID])
 +            }
 +

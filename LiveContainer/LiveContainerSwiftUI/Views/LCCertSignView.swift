@@ -143,6 +143,13 @@ enum LCCertSignProvision {
         var teamIdentifier: String
         var bundleID: String
         var expiry: Date?
+        // Custom v34: full detail for 证书详情.
+        var uuid: String = ""
+        var creationDate: Date? = nil
+        var platform: [String] = []
+        var entitlements: [String: Any] = [:]
+        var provisionedDevices: [String] = []
+        var appIDName: String = ""
     }
 
     static func parse(_ data: Data) -> Info? {
@@ -167,7 +174,13 @@ enum LCCertSignProvision {
             teamName: dict["TeamName"] as? String ?? "",
             teamIdentifier: (dict["TeamIdentifier"] as? [String])?.first ?? "",
             bundleID: bundleID,
-            expiry: dict["ExpirationDate"] as? Date
+            expiry: dict["ExpirationDate"] as? Date,
+            uuid: dict["UUID"] as? String ?? "",
+            creationDate: dict["CreationDate"] as? Date,
+            platform: dict["Platform"] as? [String] ?? [],
+            entitlements: entitlements,
+            provisionedDevices: dict["ProvisionedDevices"] as? [String] ?? [],
+            appIDName: dict["AppIDName"] as? String ?? ""
         )
     }
 }
@@ -434,6 +447,19 @@ final class LCCertSignModel: ObservableObject {
     @Published var outputs: [LCCertSignOutput] = []
     @Published var stage: String? = nil
     @Published var resultMessage: String? = nil
+    // Custom v34: DEB 自动附加 toggle + copy toast.
+    @Published var debAutoAttach: Bool = UserDefaults.standard.object(forKey: "LCCertSignDebAutoAttach") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(debAutoAttach, forKey: "LCCertSignDebAutoAttach") }
+    }
+    @Published var debPlugins: [LCCertSignDebPlugin] = []
+    @Published var toast: String? = nil
+
+    func showToast(_ text: String) {
+        toast = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+            if self.toast == text { self.toast = nil }
+        }
+    }
 
     var isBusy: Bool { stage != nil }
 
@@ -441,6 +467,7 @@ final class LCCertSignModel: ObservableObject {
         certificates = LCCertSignKeychain.loadAll()
         projects = LCCertSignStore.loadProjects()
         outputs = LCCertSignStore.loadOutputs()
+        debPlugins = LCCertSignDebStore.loadAll()
         adoptStoreInboxIfNeeded()
         adoptLegacyProjectIfNeeded()
     }
@@ -476,12 +503,64 @@ final class LCCertSignModel: ObservableObject {
                 project.certID = certificates[0].id
             }
             LCCertSignStore.saveProject(project)
+            if debAutoAttach {
+                attachDebPlugins(to: &project)
+                LCCertSignStore.saveProject(project)
+            }
             projects = LCCertSignStore.loadProjects()
             return project
         } catch {
             resultMessage = "导入失败：\(error.localizedDescription)"
             return nil
         }
+    }
+
+    // MARK: DEB 自动附加 (Custom v34)
+
+    /// Copy matching deb dylibs into the project plugin list.
+    func attachDebPlugins(to project: inout LCCertSignProject) {
+        let fm = FileManager.default
+        for deb in LCCertSignDebStore.loadAll() where deb.matches(bundleID: project.bundleID) {
+            let source = LCCertSignDebStore.dylibURL(deb)
+            guard fm.fileExists(atPath: source.path),
+                  !project.plugins.contains(deb.dylibName) else { continue }
+            let dir = LCCertSignStore.projectPluginsDir(project.id)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let destination = dir.appendingPathComponent(deb.dylibName)
+            try? fm.removeItem(at: destination)
+            if (try? fm.copyItem(at: source, to: destination)) != nil {
+                project.plugins.append(deb.dylibName)
+            }
+        }
+    }
+
+    func importDeb(from url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let imported = try LCCertSignDebStore.importDeb(at: url)
+            debPlugins = LCCertSignDebStore.loadAll()
+            var attached = 0
+            if debAutoAttach {
+                for var project in projects {
+                    let before = project.plugins.count
+                    attachDebPlugins(to: &project)
+                    if project.plugins.count > before {
+                        attached += 1
+                        updateProject(project)
+                    }
+                }
+            }
+            resultMessage = "DEB 导入完成：\(imported.map { $0.dylibName }.joined(separator: "、"))"
+                + (attached > 0 ? "，已自动附加到 \(attached) 个项目" : "")
+        } catch {
+            resultMessage = "DEB 导入失败：\(error.localizedDescription)"
+        }
+    }
+
+    func deleteDebPlugin(_ deb: LCCertSignDebPlugin) {
+        LCCertSignDebStore.delete(deb)
+        debPlugins = LCCertSignDebStore.loadAll()
     }
 
     /// Store hand-over: every IPA in Documents/CertSignInbox
@@ -608,6 +687,21 @@ final class LCCertSignModel: ObservableObject {
                 }
                 options["plugins"] = pluginNames
             }
+            // Custom v34: our own FileImportFix dylib ships in
+            // the host bundle; inject it like a plugin.
+            if project.fixFileImport {
+                if let fixURL = Bundle.main.url(forResource: "FileImportFix", withExtension: "dylib") {
+                    let copy = guestInbox.appendingPathComponent("FileImportFix.dylib")
+                    try? fm.removeItem(at: copy)
+                    try fm.copyItem(at: fixURL, to: copy)
+                    copied.append(copy)
+                    var names = options["plugins"] as? [String] ?? []
+                    if !names.contains("FileImportFix.dylib") {
+                        names.append("FileImportFix.dylib")
+                    }
+                    options["plugins"] = names
+                }
+            }
             if !project.entitlementsFile.isEmpty {
                 let entURL = LCCertSignStore.projectDir(project.id)
                     .appendingPathComponent(project.entitlementsFile)
@@ -707,6 +801,10 @@ final class LCCertSignModel: ObservableObject {
             try fm.createDirectory(at: guestInbox, withIntermediateDirectories: true)
             try? fm.removeItem(at: copy)
             try fm.copyItem(at: url, to: copy)
+            guard fm.fileExists(atPath: copy.path) else {
+                resultMessage = "安装到桌面失败：副本写入客人目录后不存在"
+                return
+            }
             defer { try? fm.removeItem(at: copy) }
             let options: [String: Any] = [
                 "ipa": output.fileName,
@@ -732,24 +830,45 @@ final class LCCertSignModel: ObservableObject {
     }
 
     func installOutputToContainer(_ output: LCCertSignOutput) {
-        let url = LCCertSignStore.outputURL(output)
         let fm = FileManager.default
+        // Custom v34: resolve the real file (meta may point at a
+        // renamed/missing name); search Outputs as fallback.
+        var url = LCCertSignStore.outputURL(output)
+        if !fm.fileExists(atPath: url.path) {
+            let items = (try? fm.contentsOfDirectory(
+                at: LCCertSignStore.outputsDir, includingPropertiesForKeys: nil)) ?? []
+            if let found = items.first(where: {
+                ["ipa", "tipa"].contains($0.pathExtension.lowercased())
+                    && $0.lastPathComponent.contains(
+                        (output.fileName as NSString).deletingPathExtension)
+            }) {
+                url = found
+            }
+        }
         guard fm.fileExists(atPath: url.path) else {
-            resultMessage = "文件不存在，可能已被删除"
+            outputs = LCCertSignStore.loadOutputs()
+            resultMessage = "文件不存在：\(output.fileName)，可能已被删除。已刷新「应用」列表。"
             return
         }
         let inbox = LCPath.docPath.appendingPathComponent("Inbox", isDirectory: true)
         try? fm.createDirectory(at: inbox, withIntermediateDirectories: true)
-        let installURL = inbox.appendingPathComponent(output.fileName)
-        try? fm.removeItem(at: installURL)
+        // Unique inbox name so a stale same-name file or the
+        // installer's inbox cleanup can't eat this copy.
+        let stamp = Int(Date().timeIntervalSince1970)
+        let installURL = inbox.appendingPathComponent(
+            "\((url.lastPathComponent as NSString).deletingPathExtension)-\(stamp).\(url.pathExtension)")
         do {
             try fm.copyItem(at: url, to: installURL)
         } catch {
             resultMessage = "安装到容器失败：\(error.localizedDescription)"
             return
         }
+        guard fm.fileExists(atPath: installURL.path) else {
+            resultMessage = "安装到容器失败：副本写入后不存在"
+            return
+        }
         DataManager.shared.model.selectedTab = .apps
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
             NotificationCenter.default.post(name: NSNotification.InstallAppNotification,
                                             object: ["url": installURL])
         }
@@ -784,7 +903,7 @@ struct LCCertSignView: View {
 
     var body: some View {
         NavigationView {
-            ZStack(alignment: .trailing) {
+            ZStack(alignment: .topTrailing) {
                 Group {
                     switch model.section {
                     case .projects:
@@ -795,8 +914,11 @@ struct LCCertSignView: View {
                         LCCertSignSettingsView(model: model)
                     }
                 }
+                // Custom v34: pill sits in the top-right toolbar
+                // row next to +, adaptive to layout width.
                 floatingPill
-                    .padding(.trailing, 10)
+                    .padding(.top, 6)
+                    .padding(.trailing, model.section == .projects ? 56 : 12)
             }
             .navigationTitle("证书签名")
             .navigationBarTitleDisplayMode(.inline)
@@ -810,6 +932,17 @@ struct LCCertSignView: View {
                         }
                         .accessibilityLabel("导入 IPA")
                     }
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if let toast = model.toast {
+                    Text(toast)
+                        .font(.subheadline)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(Capsule().fill(Color(uiColor: .secondarySystemBackground)))
+                        .shadow(radius: 6)
+                        .padding(.bottom, 28)
                 }
             }
             .overlay {
@@ -850,31 +983,33 @@ struct LCCertSignView: View {
         .navigationViewStyle(StackNavigationViewStyle())
     }
 
-    /// Floating adaptive pill （项目/应用/设置）, container-style.
+    /// Floating adaptive pill （项目/应用/设置）: horizontal,
+    /// top-right next to the + toolbar button, container-style.
     private var floatingPill: some View {
-        VStack(spacing: 4) {
+        HStack(spacing: 4) {
             ForEach(LCCertSignModel.Section.allCases, id: \.self) { section in
                 Button {
                     model.section = section
                 } label: {
-                    VStack(spacing: 2) {
+                    HStack(spacing: 4) {
                         Image(systemName: section.icon)
-                            .font(.system(size: 17))
+                            .font(.system(size: 14))
                         Text(section.rawValue)
-                            .font(.system(size: 10))
+                            .font(.system(size: 13))
                     }
-                    .frame(width: 48, height: 48)
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
                     .foregroundStyle(model.section == section ? Color.white : Color.primary)
                     .background(
-                        Circle().fill(model.section == section
-                                      ? Color.accentColor
-                                      : Color.clear)
+                        Capsule().fill(model.section == section
+                                       ? Color.accentColor
+                                       : Color.clear)
                     )
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(6)
+        .padding(5)
         .background(
             Capsule().fill(Color(uiColor: .secondarySystemBackground).opacity(0.92))
                 .shadow(color: .black.opacity(0.25), radius: 8, y: 2)
@@ -1199,8 +1334,15 @@ struct LCCertSignProjectDetailView: View {
                 HStack {
                     Image(systemName: "puzzlepiece.extension")
                         .foregroundStyle(.secondary)
-                    Text(name)
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(name)
+                            .lineLimit(1)
+                        // Custom v34: show the injection path.
+                        Text("@executable_path/Frameworks/\(name)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                     Spacer()
                     Button {
                         movePlugin(from: index, to: index - 1)
@@ -1435,6 +1577,7 @@ struct LCCertSignSettingsView: View {
     @State private var password: String = ""
     @State private var certName: String = ""
     @State private var errorMessage: String? = nil
+    @State private var choosingDeb = false
 
     var body: some View {
         List {
@@ -1474,7 +1617,7 @@ struct LCCertSignSettingsView: View {
                 }
                 ForEach(model.certificates) { cert in
                     NavigationLink {
-                        LCCertSignCertDetailView(model: model, certID: cert.id)
+                        LCCertSignCertDetailFullView(model: model, certID: cert.id)
                     } label: {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(cert.name)
@@ -1494,6 +1637,39 @@ struct LCCertSignSettingsView: View {
                         LCCertSignKeychain.delete(id: model.certificates[index].id)
                     }
                     model.reloadCertificates()
+                }
+            }
+            Section("插件") {
+                Toggle(isOn: $model.debAutoAttach) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("DEB 自动附加")
+                        Text("按插件的匹配规则附加到对应项目")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Button {
+                    choosingDeb = true
+                } label: {
+                    Label("导入 DEB 插件", systemImage: "plus")
+                }
+                ForEach(model.debPlugins) { deb in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(deb.dylibName)
+                        Text(deb.filterBundles.isEmpty
+                             ? "匹配：全部应用"
+                             : "匹配：\(deb.filterBundles.joined(separator: "、"))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("@executable_path/Frameworks/\(deb.dylibName)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .onDelete { offsets in
+                    for index in offsets {
+                        model.deleteDebPlugin(model.debPlugins[index])
+                    }
                 }
             }
             Section {
@@ -1521,6 +1697,13 @@ struct LCCertSignSettingsView: View {
             if scoped { url.stopAccessingSecurityScopedResource() }
             provisionName = url.lastPathComponent
         }, onDismiss: { choosingProvision = false })
+        .betterFileImporter(isPresented: $choosingDeb,
+                            types: [UTType(filenameExtension: "deb") ?? .data],
+                            multiple: true, callback: { urls in
+            for url in urls {
+                model.importDeb(from: url)
+            }
+        }, onDismiss: { choosingDeb = false })
         .alert("导入证书", isPresented: Binding(
             get: { errorMessage != nil },
             set: { if !$0 { errorMessage = nil } }
@@ -1624,5 +1807,408 @@ struct LCCertSignCertDetailView: View {
                 .multilineTextAlignment(.trailing)
         }
         .font(.subheadline)
+    }
+}
+
+// MARK: - Certificate detail (Custom v34, LCSign-style full detail)
+
+extension LCCertSignCertDetailView {
+    // Replaced body lives in LCCertSignCertDetailFullView below.
+}
+
+struct LCCertSignCertDetailFullView: View {
+    @ObservedObject var model: LCCertSignModel
+    let certID: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        List {
+            if let cert = model.certificates.first(where: { $0.id == certID }) {
+                let p12 = LCCertSignP12Info.parse(cert.p12Data, password: cert.password)
+                let provision = LCCertSignProvision.parse(cert.provisionData)
+                Section("证书信息") {
+                    copyRow("名称", p12?.subject.isEmpty == false ? p12!.subject : cert.name)
+                    copyRow("团队", cert.teamName)
+                    copyRow("团队 ID", cert.teamIdentifier)
+                    if let serial = p12?.serial, !serial.isEmpty {
+                        copyRow("序列号", serial)
+                    }
+                    if let issuer = p12?.issuer, !issuer.isEmpty {
+                        copyRow("颁发者", issuer)
+                    }
+                    if let expiry = cert.certExpiry {
+                        copyRow("证书到期", LCCertSignView.dateText(expiry))
+                    }
+                }
+                Section("描述文件") {
+                    copyRow("名称", cert.provisionName)
+                    if let uuid = provision?.uuid, !uuid.isEmpty {
+                        copyRow("UUID", uuid)
+                    }
+                    copyRow("Bundle ID", cert.isWildcard ? "通配符 \(cert.provisionBundleID)" : cert.provisionBundleID)
+                    if let appIDName = provision?.appIDName, !appIDName.isEmpty {
+                        copyRow("App ID 名称", appIDName)
+                    }
+                    if let created = provision?.creationDate {
+                        copyRow("创建时间", LCCertSignView.dateText(created))
+                    }
+                    if let expiry = cert.provisionExpiry {
+                        copyRow("描述文件到期", LCCertSignView.dateText(expiry))
+                    }
+                    if let platform = provision?.platform, !platform.isEmpty {
+                        copyRow("平台", platform.joined(separator: "、"))
+                    }
+                }
+                if let entitlements = provision?.entitlements, !entitlements.isEmpty {
+                    Section("权限能力") {
+                        ForEach(entitlements.keys.sorted(), id: \.self) { key in
+                            copyRow(key, Self.entitlementValue(entitlements[key]))
+                        }
+                    }
+                }
+                if let devices = provision?.provisionedDevices, !devices.isEmpty {
+                    Section("设备 UDID（\(devices.count)）") {
+                        ForEach(devices, id: \.self) { udid in
+                            copyRow("UDID", udid)
+                        }
+                    }
+                }
+                Section {
+                    Button("删除证书", role: .destructive) {
+                        LCCertSignKeychain.delete(id: cert.id)
+                        model.reloadCertificates()
+                        dismiss()
+                    }
+                }
+            } else {
+                Text("证书不存在")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("证书详情")
+        .navigationBarTitleDisplayMode(.inline)
+        .overlay(alignment: .bottom) {
+            if let toast = model.toast {
+                Text(toast)
+                    .font(.subheadline)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Capsule().fill(Color(uiColor: .secondarySystemBackground)))
+                    .shadow(radius: 6)
+                    .padding(.bottom, 28)
+            }
+        }
+    }
+
+    static func entitlementValue(_ value: Any?) -> String {
+        switch value {
+        case let bool as Bool:
+            return bool ? "true" : "false"
+        case let string as String:
+            return string
+        case let array as [Any]:
+            return array.map { entitlementValue($0) }.joined(separator: "、")
+        case let dict as [String: Any]:
+            return dict.keys.sorted().map { "\($0)=\(entitlementValue(dict[$0]))" }
+                .joined(separator: "、")
+        case let number as NSNumber:
+            return number.stringValue
+        default:
+            return String(describing: value ?? "")
+        }
+    }
+
+    private func copyRow(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .top) {
+            Text(title)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
+            Button {
+                UIPasteboard.general.string = value
+                model.showToast("已复制")
+            } label: {
+                Image(systemName: "doc.on.doc")
+                    .font(.caption)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("复制\(title)")
+        }
+        .font(.subheadline)
+        .contextMenu {
+            Button {
+                UIPasteboard.general.string = value
+                model.showToast("已复制")
+            } label: {
+                Label("复制", systemImage: "doc.on.doc")
+            }
+        }
+    }
+}
+
+// MARK: - p12 certificate fields (host, display only)
+
+enum LCCertSignP12Info {
+    struct Info {
+        var subject: String = ""
+        var issuer: String = ""
+        var serial: String = ""
+    }
+
+    static func parse(_ data: Data, password: String) -> Info? {
+        let options = [kSecImportExportPassphrase as String: password]
+        var items: CFArray?
+        guard SecPKCS12Import(data as CFData, options as CFDictionary, &items) == errSecSuccess,
+              let array = items as? [[String: Any]],
+              let identity = array.first?[kSecImportItemIdentity as String] else {
+            return nil
+        }
+        var certificate: SecCertificate?
+        guard SecIdentityCopyCertificate(identity as! SecIdentity, &certificate) == errSecSuccess,
+              let certificate else {
+            return nil
+        }
+        var info = Info()
+        info.subject = SecCertificateCopySubjectSummary(certificate) as String? ?? ""
+        if let serialData = SecCertificateCopySerialNumberData(certificate, nil) as Data? {
+            info.serial = serialData.map { String(format: "%02X", $0) }.joined()
+        }
+        // Issuer summary via normalized issuer sequence CN scan.
+        if let issuerData = SecCertificateCopyNormalizedIssuerSequence(certificate) as Data? {
+            info.issuer = extractCommonName(fromDER: issuerData)
+        }
+        return info
+    }
+
+    /// Minimal DER walk: find the last UTF8/Printable string after
+    /// the CN OID (55 04 03) in an X.501 Name sequence.
+    private static func extractCommonName(fromDER data: Data) -> String {
+        let bytes = [UInt8](data)
+        var result = ""
+        var index = 0
+        while index + 4 < bytes.count {
+            if bytes[index] == 0x06, bytes[index + 1] == 0x03,
+               bytes[index + 2] == 0x55, bytes[index + 3] == 0x04,
+               bytes[index + 4] == 0x03 {
+                var pos = index + 5
+                guard pos + 2 <= bytes.count else { break }
+                let tag = bytes[pos]
+                pos += 1
+                var length = Int(bytes[pos])
+                pos += 1
+                if length & 0x80 != 0 {
+                    let count = length & 0x7F
+                    length = 0
+                    for _ in 0..<count where pos < bytes.count {
+                        length = (length << 8) | Int(bytes[pos])
+                        pos += 1
+                    }
+                }
+                if (tag == 0x0C || tag == 0x13 || tag == 0x16),
+                   pos + length <= bytes.count {
+                    result = String(decoding: bytes[pos..<(pos + length)], as: UTF8.self)
+                }
+                index = pos + length
+            } else {
+                index += 1
+            }
+        }
+        return result
+    }
+}
+
+// MARK: - DEB plugins (Custom v34)
+
+struct LCCertSignDebPlugin: Identifiable, Codable {
+    var id: String
+    var dylibName: String
+    var filterBundles: [String]
+    var debName: String
+
+    func matches(bundleID: String) -> Bool {
+        if filterBundles.isEmpty { return true }
+        return filterBundles.contains { rule in
+            rule == bundleID
+                || (rule.hasSuffix("*") && bundleID.hasPrefix(String(rule.dropLast())))
+                || bundleID.hasPrefix(rule + ".")
+        }
+    }
+}
+
+enum LCCertSignDebStore {
+    static var dir: URL {
+        LCCertSignStore.root.appendingPathComponent("DebPlugins", isDirectory: true)
+    }
+
+    static func dylibURL(_ deb: LCCertSignDebPlugin) -> URL {
+        dir.appendingPathComponent(deb.id, isDirectory: true)
+            .appendingPathComponent(deb.dylibName)
+    }
+
+    static func loadAll() -> [LCCertSignDebPlugin] {
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: nil) else { return [] }
+        return items.compactMap { sub -> LCCertSignDebPlugin? in
+            guard let data = try? Data(contentsOf: sub.appendingPathComponent("meta.json")) else {
+                return nil
+            }
+            return try? JSONDecoder().decode(LCCertSignDebPlugin.self, from: data)
+        }.sorted { $0.dylibName < $1.dylibName }
+    }
+
+    static func delete(_ deb: LCCertSignDebPlugin) {
+        try? FileManager.default.removeItem(
+            at: dir.appendingPathComponent(deb.id, isDirectory: true))
+    }
+
+    /// Parse a .deb (ar archive -> data.tar.*), extract
+    /// MobileSubstrate dylibs + filter plists, store them.
+    static func importDeb(at url: URL) throws -> [LCCertSignDebPlugin] {
+        let data = try Data(contentsOf: url)
+        let members = try arMembers(data)
+        guard let dataTar = members.first(where: { $0.name.hasPrefix("data.tar") }) else {
+            throw NSError(domain: "LCCertSignDeb", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "deb 里找不到 data.tar"])
+        }
+        let tarData = try decompress(dataTar.data, memberName: dataTar.name)
+        let files = tarFiles(tarData)
+        var filters: [String: [String]] = [:]
+        var dylibs: [(name: String, data: Data)] = []
+        for file in files {
+            let lower = file.name.lowercased()
+            guard lower.contains("mobilesubstrate/dynamiclibraries/") else { continue }
+            if lower.hasSuffix(".dylib") {
+                dylibs.append(((file.name as NSString).lastPathComponent, file.data))
+            } else if lower.hasSuffix(".plist") {
+                let base = ((file.name as NSString).lastPathComponent as NSString)
+                    .deletingPathExtension
+                if let object = try? PropertyListSerialization.propertyList(
+                    from: file.data, options: [], format: nil),
+                   let dict = object as? [String: Any],
+                   let filter = dict["Filter"] as? [String: Any],
+                   let bundles = filter["Bundles"] as? [String] {
+                    filters[base] = bundles
+                }
+            }
+        }
+        guard !dylibs.isEmpty else {
+            throw NSError(domain: "LCCertSignDeb", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "deb 里没有 MobileSubstrate 插件 dylib"])
+        }
+        let fm = FileManager.default
+        var imported: [LCCertSignDebPlugin] = []
+        for dylib in dylibs {
+            let base = (dylib.name as NSString).deletingPathExtension
+            let deb = LCCertSignDebPlugin(
+                id: UUID().uuidString,
+                dylibName: dylib.name,
+                filterBundles: filters[base] ?? [],
+                debName: url.lastPathComponent
+            )
+            let sub = dir.appendingPathComponent(deb.id, isDirectory: true)
+            try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+            try dylib.data.write(to: sub.appendingPathComponent(dylib.name), options: .atomic)
+            if let meta = try? JSONEncoder().encode(deb) {
+                try? meta.write(to: sub.appendingPathComponent("meta.json"), options: .atomic)
+            }
+            imported.append(deb)
+        }
+        return imported
+    }
+
+    private static func arMembers(_ data: Data) throws -> [(name: String, data: Data)] {
+        let bytes = [UInt8](data)
+        guard bytes.count > 8,
+              String(decoding: bytes[0..<8], as: UTF8.self) == "!<arch>\n" else {
+            throw NSError(domain: "LCCertSignDeb", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "不是有效的 deb 文件"])
+        }
+        var members: [(String, Data)] = []
+        var pos = 8
+        while pos + 60 <= bytes.count {
+            let header = bytes[pos..<(pos + 60)]
+            let name = String(decoding: header[0..<16], as: UTF8.self)
+                .trimmingCharacters(in: .whitespaces)
+                .replacingOccurrences(of: "/", with: "")
+            let sizeText = String(decoding: header[48..<58], as: UTF8.self)
+                .trimmingCharacters(in: .whitespaces)
+            guard let size = Int(sizeText), pos + 60 + size <= bytes.count else { break }
+            members.append((name, Data(bytes[(pos + 60)..<(pos + 60 + size)])))
+            pos += 60 + size + (size % 2)
+        }
+        return members
+    }
+
+    private static func decompress(_ data: Data, memberName: String) throws -> Data {
+        if memberName.hasSuffix(".tar") { return data }
+        let algorithm: compression_algorithm
+        if memberName.hasSuffix(".gz") {
+            algorithm = COMPRESSION_ZLIB
+        } else if memberName.hasSuffix(".xz") || memberName.hasSuffix(".lzma") {
+            algorithm = COMPRESSION_LZMA
+        } else if memberName.hasSuffix(".bz2") {
+            algorithm = COMPRESSION_BZ2
+        } else {
+            throw NSError(domain: "LCCertSignDeb", code: 4,
+                          userInfo: [NSLocalizedDescriptionKey: "不支持的 deb 压缩格式：\(memberName)"])
+        }
+        // gzip wrapper: skip header, raw deflate via zlib stream.
+        var payload = data
+        if memberName.hasSuffix(".gz"), data.count > 18 {
+            payload = data.subdata(in: 10..<(data.count - 8))
+        }
+        var capacity = max(data.count * 8, 1 << 20)
+        for _ in 0..<6 {
+            var output = Data(count: capacity)
+            let written = output.withUnsafeMutableBytes { dst -> Int in
+                payload.withUnsafeBytes { src -> Int in
+                    guard let dstBase = dst.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                          let srcBase = src.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                        return 0
+                    }
+                    return compression_decode_buffer(
+                        dstBase, capacity, srcBase, payload.count, nil, algorithm)
+                }
+            }
+            if written > 0, written < capacity {
+                output.count = written
+                return output
+            }
+            capacity *= 4
+        }
+        throw NSError(domain: "LCCertSignDeb", code: 5,
+                      userInfo: [NSLocalizedDescriptionKey: "deb 解压失败"])
+    }
+
+    private static func tarFiles(_ data: Data) -> [(name: String, data: Data)] {
+        let bytes = [UInt8](data)
+        var files: [(String, Data)] = []
+        var pos = 0
+        var longName: String? = nil
+        while pos + 512 <= bytes.count {
+            let header = bytes[pos..<(pos + 512)]
+            if header.allSatisfy({ $0 == 0 }) { break }
+            var name = String(decoding: header[0..<100].prefix { $0 != 0 }, as: UTF8.self)
+            let prefix = String(decoding: header[345..<500].prefix { $0 != 0 }, as: UTF8.self)
+            if !prefix.isEmpty { name = prefix + "/" + name }
+            let sizeText = String(decoding: header[124..<136], as: UTF8.self)
+                .trimmingCharacters(in: CharacterSet(charactersIn: " \0"))
+            let size = Int(sizeText, radix: 8) ?? 0
+            let type = header[156]
+            let bodyStart = pos + 512
+            guard bodyStart + size <= bytes.count else { break }
+            let body = Data(bytes[bodyStart..<(bodyStart + size)])
+            if type == UInt8(ascii: "L") {
+                longName = String(decoding: body.prefix { $0 != 0 }, as: UTF8.self)
+            } else if type == UInt8(ascii: "0") || type == 0 {
+                files.append((longName ?? name, body))
+                longName = nil
+            }
+            pos = bodyStart + ((size + 511) / 512) * 512
+        }
+        return files
     }
 }
