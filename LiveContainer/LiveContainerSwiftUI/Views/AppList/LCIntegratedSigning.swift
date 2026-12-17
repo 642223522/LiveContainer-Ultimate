@@ -221,6 +221,63 @@ final class LCIntegratedSigningModel: ObservableObject {
     @Published var healthApple: String? = nil
     @Published var healthRunning = false
 
+    // Custom v30: ID-signed apps snapshot from guest core.
+    struct SignedAppItem: Identifiable {
+        var name: String
+        var bundleIdentifier: String
+        var version: String
+        var expiration: Date
+        var isActive: Bool
+        var id: String { bundleIdentifier }
+        var daysRemaining: Int {
+            max(0, Int(expiration.timeIntervalSinceNow / 86400))
+        }
+    }
+    struct AppIDItem: Identifiable {
+        var name: String
+        var bundleIdentifier: String
+        var expiration: Date?
+        var id: String { bundleIdentifier }
+    }
+    @Published var signedApps: [SignedAppItem] = []
+    @Published var signedAppsLoaded = false
+    @Published var signedAppsError: String? = nil
+    @Published var remainingAppIDs: Int? = nil
+    @Published var appIDItems: [AppIDItem] = []
+
+    func fetchSignedApps() async {
+        do {
+            let json = try await LCSideStoreAppsClient.fetchSignedAppsJSON()
+            guard let data = json.data(using: .utf8),
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                signedAppsError = "已签数据解析失败"
+                signedAppsLoaded = true
+                return
+            }
+            signedApps = ((obj["apps"] as? [[String: Any]]) ?? []).map { entry in
+                SignedAppItem(
+                    name: entry["name"] as? String ?? "",
+                    bundleIdentifier: entry["bundleIdentifier"] as? String ?? "",
+                    version: entry["version"] as? String ?? "",
+                    expiration: Date(timeIntervalSince1970: entry["expiration"] as? Double ?? 0),
+                    isActive: entry["isActive"] as? Bool ?? false)
+            }
+            let remaining = obj["remainingAppIDs"] as? Int ?? -1
+            remainingAppIDs = remaining >= 0 ? remaining : nil
+            appIDItems = ((obj["appIDs"] as? [[String: Any]]) ?? []).map { entry in
+                AppIDItem(
+                    name: entry["name"] as? String ?? "",
+                    bundleIdentifier: entry["bundleIdentifier"] as? String ?? "",
+                    expiration: (entry["expiration"] as? Double).map { Date(timeIntervalSince1970: $0) })
+            }
+            signedAppsError = nil
+            signedAppsLoaded = true
+        } catch {
+            signedAppsError = error.localizedDescription
+            signedAppsLoaded = true
+        }
+    }
+
     @Published var refreshing = false
     @Published var refreshProgress: Double = 0
 
@@ -774,6 +831,8 @@ final class LCIntegratedSigningModel: ObservableObject {
 
 struct LCIntegratedSigningView: View {
     @StateObject private var model = LCIntegratedSigningModel()
+    @State private var accountExpanded = false
+    @State private var appIDsExpanded = false
     @State private var showResetAdi = false
     @State private var showSignOut = false
     @State private var keepHeadersOnReset = true
@@ -788,6 +847,7 @@ struct LCIntegratedSigningView: View {
             accountSection
             loginSection
             refreshSection
+            signedAppsSection
             anisetteSection
             overrideSection
             healthSection
@@ -805,6 +865,7 @@ struct LCIntegratedSigningView: View {
         }
         .onAppear {
             model.reload()
+            Task { await model.fetchSignedApps() }
             if loginEmail.isEmpty, let email = model.accountEmail {
                 loginEmail = email
             }
@@ -866,36 +927,48 @@ struct LCIntegratedSigningView: View {
 
     private var accountSection: some View {
         Section {
-            HStack {
-                Image(systemName: "person.crop.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(.blue)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.accountEmail ?? "未登录 / 读不到账号")
-                        .font(.headline)
-                    Text(accountSubtitle)
-                        .font(.caption)
+            // Custom v30: collapsed by default — only the ID row;
+            // arrow expands the detail rows below.
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) { accountExpanded.toggle() }
+            } label: {
+                HStack {
+                    Image(systemName: "person.crop.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.blue)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.accountEmail ?? "未登录 / 读不到账号")
+                            .font(.headline)
+                            .foregroundStyle(.primary)
+                        Text(accountSubtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if let days = model.profile?.daysRemaining {
+                        Text(model.profile?.isExpired == true ? "已过期" : "\(days) 天")
+                            .font(.headline)
+                            .foregroundStyle(days <= 1 ? .red : (days <= 3 ? .orange : .green))
+                    }
+                    Image(systemName: accountExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption.bold())
                         .foregroundStyle(.secondary)
                 }
-                Spacer()
-                if let days = model.profile?.daysRemaining {
-                    Text(model.profile?.isExpired == true ? "已过期" : "\(days) 天")
-                        .font(.headline)
-                        .foregroundStyle(days <= 1 ? .red : (days <= 3 ? .orange : .green))
-                }
             }
-            if let expiration = model.profile?.expirationDate {
+            if accountExpanded, let expiration = model.profile?.expirationDate {
                 row("签名到期", expiration.formatted(date: .abbreviated, time: .shortened))
             }
-            if let team = model.profile?.teamName {
+            if accountExpanded, let team = model.profile?.teamName {
                 row("Team", team)
             }
-            if let teamID = model.profile?.teamIdentifier {
+            if accountExpanded, let teamID = model.profile?.teamIdentifier {
                 row("Team ID", teamID)
             }
-            row("签名证书", model.hasCertificate ? "已保存（与内嵌 SideStore 共用）" : "未检测到")
-            row("adi.pb", model.hasAdiPb ? "已保存" : "无")
-            row("设备配对", model.pairingExists ? "配对文件已就绪" : "未检测到配对文件")
+            if accountExpanded {
+                row("签名证书", model.hasCertificate ? "已保存（与内嵌 SideStore 共用）" : "未检测到")
+                row("adi.pb", model.hasAdiPb ? "已保存" : "无")
+                row("设备配对", model.pairingExists ? "配对文件已就绪" : "未检测到配对文件")
+            }
         } header: {
             Text("账号")
         } footer: {
@@ -1050,6 +1123,84 @@ struct LCIntegratedSigningView: View {
             }
         } header: {
             Text("刷新")
+        }
+    }
+
+    // Custom v30: which apps this ID has signed, mirroring
+    // embedded SideStore 我的应用 （已激活 / 剩余 App ID / 查看 App ID).
+    private var signedAppsSection: some View {
+        Section {
+            if !model.signedAppsLoaded {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("正在读取已签软件…").font(.caption).foregroundStyle(.secondary)
+                }
+            } else if let error = model.signedAppsError {
+                Text("读取失败：\(error)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("重试") {
+                    Task { await model.fetchSignedApps() }
+                }
+            } else if model.signedApps.isEmpty {
+                Text("这个 ID 还没有签过软件")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(model.signedApps) { app in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(app.name)
+                            Text("\(app.bundleIdentifier) · v\(app.version)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if app.isActive {
+                            Text(app.expiration < Date() ? "已过期" : "\(app.daysRemaining) 天")
+                                .font(.caption.bold())
+                                .foregroundStyle(app.daysRemaining <= 1 ? .red : (app.daysRemaining <= 3 ? .orange : .green))
+                        } else {
+                            Text("未激活")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            if let remaining = model.remainingAppIDs {
+                row("剩余 App ID", "\(remaining) 个")
+            }
+            if !model.appIDItems.isEmpty {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { appIDsExpanded.toggle() }
+                } label: {
+                    HStack {
+                        Text("查看 App ID（\(model.appIDItems.count)）")
+                        Spacer()
+                        Image(systemName: appIDsExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if appIDsExpanded {
+                    ForEach(model.appIDItems) { item in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.bundleIdentifier)
+                                .font(.caption)
+                            if let expiration = item.expiration {
+                                Text("到期 \(expiration.formatted(date: .abbreviated, time: .omitted))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text("已签软件")
+        } footer: {
+            Text("与内嵌 SideStore「我的应用」同一份数据。免费 ID 最多同时激活 3 个、每周 10 个 App ID。")
         }
     }
 

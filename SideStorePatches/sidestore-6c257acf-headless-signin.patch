@@ -1,5 +1,5 @@
 diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthManager.swift
-index c426783..9770454 100644
+index c426783..3df5f16 100644
 --- a/SideStore/Core/Auth/AuthManager.swift
 +++ b/SideStore/Core/Auth/AuthManager.swift
 @@ -13,6 +13,8 @@ import CoreData
@@ -11,7 +11,7 @@ index c426783..9770454 100644
      
      private var portalProxy: DeveloperPortalProxyWithAuth {
          DeveloperPortalProxy.shared as! DeveloperPortalProxyWithAuth
-@@ -217,3 +219,230 @@ fileprivate extension DatabaseManager {
+@@ -217,3 +219,325 @@ fileprivate extension DatabaseManager {
          }
      }
  }
@@ -238,6 +238,101 @@ index c426783..9770454 100644
 +            } catch {
 +                let message = handler.lastError?.localizedDescription ?? error.localizedDescription
 +                completion(message)
++            }
++        }
++    }
++
++    // Custom v30: read-only signed-apps snapshot for the host
++    // signing page （已激活 / 剩余 App ID / 查看 App ID), mirroring
++    // My Apps. Local CoreData only; App ID sync stays with the
++    // guest UI / refresh pipeline.
++    @objc(signedAppsWithCompletion:)
++    public static func signedApps(completion: @escaping (String?) -> Void) {
++        DispatchQueue.main.async {
++            let context = DatabaseManager.shared.viewContext
++            let apps = InstalledApp.all(in: context)
++            let team = Team.first(satisfying: NSPredicate(format: "%K == YES", #keyPath(Team.isActiveTeam)), in: context)
++                ?? Team.all(in: context).first
++            var appIDs: [[String: Any]] = []
++            var remaining = -1
++            if let team {
++                appIDs = team.appIDs.map { appID in
++                    var entry: [String: Any] = [
++                        "name": appID.name,
++                        "bundleIdentifier": appID.bundleIdentifier,
++                    ]
++                    if let expiration = appID.expirationDate {
++                        entry["expiration"] = expiration.timeIntervalSince1970
++                    }
++                    return entry
++                }.sorted { ($0["bundleIdentifier"] as? String ?? "") < ($1["bundleIdentifier"] as? String ?? "") }
++                if team.type == .free {
++                    remaining = Team.maximumFreeAppIDs - team.appIDs.count
++                }
++            }
++            let payload: [String: Any] = [
++                "apps": apps.map { app in
++                    [
++                        "name": app.name,
++                        "bundleIdentifier": app.bundleIdentifier,
++                        "version": app.version,
++                        "expiration": app.expirationDate.timeIntervalSince1970,
++                        "isActive": app.isActive,
++                    ] as [String: Any]
++                }.sorted { ($0["expiration"] as? Double ?? 0) < ($1["expiration"] as? Double ?? 0) },
++                "remainingAppIDs": remaining,
++                "appIDs": appIDs,
++            ]
++            if let data = try? JSONSerialization.data(withJSONObject: payload),
++               let json = String(data: data, encoding: .utf8) {
++                completion(json)
++            } else {
++                completion(nil)
++            }
++        }
++    }
++
++    // Custom v30: ID-sign install from the host container menu.
++    // The host copies the picked IPA into guest Documents/
++    // LCInstallInbox and passes only the file name; install runs
++    // the exact AppManager pipeline the guest UI uses, same
++    // account/cert pool. No presenter headlessly: decisions that
++    // need UI fail honestly instead of hanging.
++    @objc(installIPAWithFileName:progress:completion:)
++    public static func installIPA(fileName: String,
++                                  progress: @escaping (Double) -> Void,
++                                  completion: @escaping (String?) -> Void) {
++        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
++        guard let documents else {
++            completion("找不到内嵌 SideStore 文档目录")
++            return
++        }
++        let fileURL = documents
++            .appendingPathComponent("LCInstallInbox", isDirectory: true)
++            .appendingPathComponent((fileName as NSString).lastPathComponent)
++        guard FileManager.default.fileExists(atPath: fileURL.path) else {
++            completion("安装文件不存在：\(fileName)")
++            return
++        }
++        DispatchQueue.main.async {
++            let group = AppManager.shared.install(.url(fileURL), presentingViewController: nil) { result in
++                switch result {
++                case .success(let installedApp):
++                    completion(nil)
++                    _ = installedApp
++                case .failure(let error):
++                    completion(error.localizedDescription)
++                }
++            }
++            let observation = group.progress.observe(\.fractionCompleted, options: [.new]) { observed, _ in
++                progress(observed.fractionCompleted)
++            }
++            // Keep the observation alive until the group finishes.
++            DispatchQueue.global(qos: .utility).async {
++                while !group.progress.isFinished && !group.progress.isCancelled {
++                    Thread.sleep(forTimeInterval: 1)
++                }
++                observation.invalidate()
 +            }
 +        }
 +    }

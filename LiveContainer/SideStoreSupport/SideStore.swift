@@ -69,6 +69,19 @@ public struct RefreshAllAppsIntent: AppIntent, CustomIntentMigratedAppIntent, Pr
 
 /// Custom v21: host entry point for headless embedded-SideStore
 /// sign-in. Password transits local XPC only; never logged here.
+/// Custom v30: signed-apps snapshot + ID-sign install through the
+/// embedded SideStore core. Same account/cert pool as guest UI.
+public enum LCSideStoreAppsClient {
+    public static func fetchSignedAppsJSON() async throws -> String {
+        try await RefreshHandler.shared.startFetchSignedApps()
+    }
+
+    public static func installIPA(fileName: String,
+                                  progress: @escaping (Double) -> Void = { _ in }) async throws {
+        try await RefreshHandler.shared.startInstallIPA(fileName: fileName, progress: progress)
+    }
+}
+
 public enum LCHeadlessSignInClient {
     public static func signIn(email: String,
                               password: String,
@@ -95,6 +108,10 @@ class RefreshHandler: NSObject, RefreshServer {
     var signInGuestEntered = false
     let signInLock = NSLock()
     var launchContinuation: UnsafeContinuation<(), any Error>? = nil
+    // Custom v30
+    var signedAppsContinuation: UnsafeContinuation<String, any Error>? = nil
+    var installContinuation: UnsafeContinuation<(), any Error>? = nil
+    var installProgressHandler: ((Double) -> Void)? = nil
     var progress: Progress? = nil
     var listener: NSXPCListener? = nil
     var sideStorePid: Int32 = 0
@@ -345,5 +362,71 @@ class RefreshHandler: NSObject, RefreshServer {
     func removePendingNotificationRequests(withIdentifiers identifiers: [String]) {
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: identifiers)
     }
-    
+
+    // Custom v30: signed-apps snapshot (read-only guest query).
+    func startFetchSignedApps() async throws -> String {
+        if signedAppsContinuation != nil {
+            throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "已有查询在进行中"])
+        }
+        try await ensureSideStoreLaunched()
+        guard let client else {
+            throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "内嵌 SideStore 未就绪"])
+        }
+        return try await withUnsafeThrowingContinuation { (continuation: UnsafeContinuation<String, any Error>) in
+            signedAppsContinuation = continuation
+            client.fetchSignedApps()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+                guard let self, let pending = self.signedAppsContinuation else { return }
+                self.signedAppsContinuation = nil
+                pending.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "查询已签软件超时"]))
+            }
+        }
+    }
+
+    func signedAppsResult(_ json: String?) {
+        guard let continuation = signedAppsContinuation else { return }
+        signedAppsContinuation = nil
+        if let json {
+            continuation.resume(returning: json)
+        } else {
+            continuation.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "内嵌 SideStore 缺少已签查询入口"]))
+        }
+    }
+
+    // Custom v30: ID-sign install. File must already sit in guest
+    // Documents/LCInstallInbox (host copies it there).
+    func startInstallIPA(fileName: String, progress: @escaping (Double) -> Void) async throws {
+        if c != nil || signInContinuation != nil || installContinuation != nil {
+            throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "已有刷新、登录或安装任务在进行中"])
+        }
+        try await ensureSideStoreLaunched()
+        guard let client else {
+            throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "内嵌 SideStore 未就绪，请打开内嵌 SideStore 安装"])
+        }
+        installProgressHandler = progress
+        defer { installProgressHandler = nil }
+        try await withUnsafeThrowingContinuation { (continuation: UnsafeContinuation<(), any Error>) in
+            installContinuation = continuation
+            client.installIPA(withFileName: fileName)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 900) { [weak self] in
+                guard let self, let pending = self.installContinuation else { return }
+                self.installContinuation = nil
+                pending.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "ID 签名安装超时（15 分钟无响应），请打开内嵌 SideStore 查看"]))
+            }
+        }
+    }
+
+    func installProgress(_ value: Double) {
+        installProgressHandler?(value)
+    }
+
+    func installFinished(_ error: String?) {
+        guard let continuation = installContinuation else { return }
+        installContinuation = nil
+        if let error {
+            continuation.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: error]))
+        } else {
+            continuation.resume()
+        }
+    }
 }

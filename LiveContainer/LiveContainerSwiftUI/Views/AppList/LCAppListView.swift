@@ -9,6 +9,7 @@ import Combine
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import SideStoreSupport
 
 class SearchContext: ObservableObject {
     @Published var query: String = ""
@@ -414,6 +415,9 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     @State var didAppear = false
     // ipa choosing stuff
     @State var choosingIPA = false
+    // Custom v30: ID-sign install via embedded SideStore core.
+    @State var choosingIDIPA = false
+    @State var idInstallResult: String? = nil
     @State var errorShow = false
     @State var errorInfo = ""
     
@@ -618,6 +622,12 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                                         Button("lc.appList.openLink".loc, systemImage: "link") {
                                             Task { await onOpenWebViewTapped() }
                                         }
+                                        // Custom v30: ID-sign install
+                                        // (file only) below the three
+                                        // container install options.
+                                        Button("ID 签名安装", systemImage: "person.badge.key") {
+                                            choosingIDIPA = true
+                                        }
                                     } label: {
                                         Label("add", systemImage: "plus")
                                     }
@@ -702,6 +712,19 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         }, onDismiss: {
             choosingIPA = false
         })
+        .betterFileImporter(isPresented: $choosingIDIPA, types: [.ipa, .tipa], multiple: false, callback: { fileUrls in
+            Task { await startIDSignInstall(fileUrls[0]) }
+        }, onDismiss: {
+            choosingIDIPA = false
+        })
+        .alert("ID 签名安装", isPresented: Binding(
+            get: { idInstallResult != nil },
+            set: { if !$0 { idInstallResult = nil } }
+        )) {
+            Button("lc.common.ok".loc) { idInstallResult = nil }
+        } message: {
+            Text(idInstallResult ?? "")
+        }
         .alert("lc.appList.installation".loc, isPresented: $installReplaceAlert.show) {
             ForEach(installOptions, id: \.self) { installOption in
                 Button(role: installOption.isReplace ? .destructive : nil, action: {
@@ -980,6 +1003,46 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
 
 
     
+    // Custom v30: copy picked IPA into guest Documents/
+    // LCInstallInbox and run embedded SideStore ID-sign install
+    // headlessly. Same account/cert pool; quota and pipeline
+    // errors surface honestly. Temp copy always cleaned up.
+    func startIDSignInstall(_ fileURL: URL) async {
+        installprogressVisible = true
+        installProgressPercentage = 0
+        defer {
+            installprogressVisible = false
+            installProgressPercentage = 0
+        }
+        let inbox = LCPath.docPath
+            .appendingPathComponent("SideStore", isDirectory: true)
+            .appendingPathComponent("Documents", isDirectory: true)
+            .appendingPathComponent("LCInstallInbox", isDirectory: true)
+        let fileName = fileURL.lastPathComponent
+        let destination = inbox.appendingPathComponent(fileName)
+        do {
+            try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+            try? FileManager.default.removeItem(at: destination)
+            let scoped = fileURL.startAccessingSecurityScopedResource()
+            defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
+            try FileManager.default.copyItem(at: fileURL, to: destination)
+        } catch {
+            idInstallResult = "复制安装文件失败：\(error.localizedDescription)"
+            return
+        }
+        defer { try? FileManager.default.removeItem(at: destination) }
+        do {
+            try await LCSideStoreAppsClient.installIPA(fileName: fileName) { value in
+                Task { @MainActor in
+                    installProgressPercentage = Float(value)
+                }
+            }
+            idInstallResult = "ID 签名安装完成，临时文件已删除"
+        } catch {
+            idInstallResult = "ID 签名安装失败：\(error.localizedDescription)（临时文件已删除）"
+        }
+    }
+
     func startInstallApp(_ fileUrl:URL) async {
         do {
             self.installprogressVisible = true

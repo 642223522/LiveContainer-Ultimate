@@ -19,6 +19,10 @@ __attribute__((swift_attr("@Sendable")))
 - (void)signInFinished:(NSString*)error;
 // Custom v23: headless sign-in stage diagnostics (guest -> host UI log).
 - (void)signInProgress:(NSString*)stage;
+// Custom v30: signed-apps snapshot + ID-sign install callbacks.
+- (void)signedAppsResult:(NSString*)json;
+- (void)installProgress:(double)value;
+- (void)installFinished:(NSString*)error;
 - (void)onConnection:(NSXPCConnection*)connection;
 - (void)finishedLaunching;
 - (void)addNotificationRequest:(UNNotificationRequest*)request;
@@ -30,6 +34,10 @@ __attribute__((swift_attr("@Sendable")))
 // Custom v21: drive embedded SideStore sign-in core headlessly.
 // Password transits local XPC only; never log it.
 - (void)signInWithEmail:(NSString*)email password:(NSString*)password;
+// Custom v30: read-only signed-apps query + ID-sign install of a
+// file the host copied into guest Documents/LCInstallInbox.
+- (void)fetchSignedApps;
+- (void)installIPAWithFileName:(NSString*)fileName;
 @end
 
 @interface LiveProcessSideStoreHandler : NSObject
