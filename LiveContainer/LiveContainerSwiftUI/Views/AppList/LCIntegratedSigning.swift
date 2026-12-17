@@ -230,7 +230,9 @@ final class LCIntegratedSigningModel: ObservableObject {
         var isActive: Bool
         var id: String { bundleIdentifier }
         var daysRemaining: Int {
-            max(0, Int(expiration.timeIntervalSinceNow / 86400))
+            // Ceil like SideStore My Apps / account card: 6d23h left
+            // after a refresh must read 7 天， not 6 (v31 fix).
+            max(0, Int(ceil(expiration.timeIntervalSinceNow / 86400)))
         }
     }
     struct AppIDItem: Identifiable {
@@ -255,11 +257,20 @@ final class LCIntegratedSigningModel: ObservableObject {
                 return
             }
             signedApps = ((obj["apps"] as? [[String: Any]]) ?? []).map { entry in
-                SignedAppItem(
+                var expiration = Date(timeIntervalSince1970: entry["expiration"] as? Double ?? 0)
+                // Guest CoreData can lag a just-finished refresh; for
+                // our own row trust the actual embedded profile expiry
+                // when it is later (v31).
+                if entry["bundleIdentifier"] as? String == Bundle.main.bundleIdentifier,
+                   let profileExpiration = profile?.expirationDate,
+                   profileExpiration > expiration {
+                    expiration = profileExpiration
+                }
+                return SignedAppItem(
                     name: entry["name"] as? String ?? "",
                     bundleIdentifier: entry["bundleIdentifier"] as? String ?? "",
                     version: entry["version"] as? String ?? "",
-                    expiration: Date(timeIntervalSince1970: entry["expiration"] as? Double ?? 0),
+                    expiration: expiration,
                     isActive: entry["isActive"] as? Bool ?? false)
             }
             let remaining = obj["remainingAppIDs"] as? Int ?? -1
@@ -652,6 +663,7 @@ final class LCIntegratedSigningModel: ObservableObject {
             UserDefaults.standard.set(false, forKey: Self.sessionExpiredKey)
             appendLoginLog("宿主：登录成功")
             reload()
+            await fetchSignedApps()
             statusMessage = "登录成功"
         } catch {
             appendLoginLog("宿主：登录失败：\(error.localizedDescription)")
@@ -809,6 +821,9 @@ final class LCIntegratedSigningModel: ObservableObject {
                 refreshProgress = 1
                 UserDefaults.standard.set(false, forKey: Self.sessionExpiredKey)
                 reload()
+                // v31: signed-apps expiry must follow the refresh,
+                // not stay at the pre-refresh snapshot.
+                await fetchSignedApps()
                 statusMessage = "刷新完成"
             } catch {
                 let text = error.localizedDescription
@@ -858,6 +873,7 @@ struct LCIntegratedSigningView: View {
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 model.reload()
+                Task { await model.fetchSignedApps() }
                 if loginEmail.isEmpty, let email = model.accountEmail {
                     loginEmail = email
                 }
