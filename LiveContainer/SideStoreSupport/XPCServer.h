@@ -21,6 +21,8 @@ __attribute__((swift_attr("@Sendable")))
 - (void)signInProgress:(NSString*)stage;
 // Custom v30: signed-apps snapshot + ID-sign install callbacks.
 - (void)signedAppsResult:(NSString*)json;
+// Custom v31: effective Anisette node after guest-side set.
+- (void)anisetteURLSet:(NSString*)url;
 - (void)installProgress:(double)value;
 - (void)installFinished:(NSString*)error;
 - (void)onConnection:(NSXPCConnection*)connection;
@@ -38,6 +40,8 @@ __attribute__((swift_attr("@Sendable")))
 // file the host copied into guest Documents/LCInstallInbox.
 - (void)fetchSignedApps;
 - (void)installIPAWithFileName:(NSString*)fileName;
+// Custom v31: set Anisette node via guest UserDefaults (cfprefsd-safe).
+- (void)setAnisetteURL:(NSString*)url;
 @end
 
 @interface LiveProcessSideStoreHandler : NSObject

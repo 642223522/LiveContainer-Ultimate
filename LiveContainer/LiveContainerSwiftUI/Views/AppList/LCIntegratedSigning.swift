@@ -281,6 +281,11 @@ final class LCIntegratedSigningModel: ObservableObject {
                     bundleIdentifier: entry["bundleIdentifier"] as? String ?? "",
                     expiration: (entry["expiration"] as? Double).map { Date(timeIntervalSince1970: $0) })
             }
+            // Custom v31: guest defaults readback is the truth for
+            // the selected node (host plist can be stale).
+            if let guestURL = obj["menuAnisetteURL"] as? String, !guestURL.isEmpty {
+                currentServerURL = guestURL
+            }
             signedAppsError = nil
             signedAppsLoaded = true
         } catch {
@@ -410,7 +415,19 @@ final class LCIntegratedSigningModel: ObservableObject {
     func selectServer(_ address: String) {
         currentServerURL = address
         LCSideSharedStore.updateDefaults { $0["menuAnisetteURL"] = address }
-        statusMessage = "已切换节点，内嵌 SideStore 下次启动生效"
+        // Custom v31: host plist edit alone reverted on re-entry
+        // (guest cfprefsd overwrote it). Set through the guest's
+        // own UserDefaults and confirm with its readback.
+        Task {
+            do {
+                let effective = try await LCSideStoreAppsClient.setAnisetteURL(address)
+                currentServerURL = effective
+                LCSideSharedStore.updateDefaults { $0["menuAnisetteURL"] = effective }
+                statusMessage = "已切换节点并保存"
+            } catch {
+                statusMessage = "节点已选，客人确认失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     func setRotation(_ enabled: Bool) {

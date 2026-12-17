@@ -32,6 +32,9 @@
 + (void)installIPAWithFileName:(NSString*)fileName
                       progress:(void (^)(double value))progress
                     completion:(void (^)(NSString* _Nullable error))completion;
+// Custom v31: Anisette node set via guest UserDefaults.
++ (void)setAnisetteURL:(NSString*)url
+            completion:(void (^)(NSString* _Nullable effectiveURL))completion;
 @end
 
 static LiveProcessSideStoreHandler* handler = nil;
@@ -174,6 +177,25 @@ void installSideStoreHooks(void);
                             completion:^(NSString* _Nullable error) {
                                 [handler.server installFinished:error];
                             }];
+    });
+}
+
+// Custom v31: set Anisette node through guest UserDefaults so
+// cfprefsd does not overwrite the host's plist edit on flush.
+- (void)setAnisetteURL:(NSString*)url {
+    if(!handler) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        Class facade = NSClassFromString(@"LCHeadlessSignIn");
+        SEL entry = @selector(setAnisetteURL:completion:);
+        if(!facade || ![facade respondsToSelector:entry]) {
+            [handler.server anisetteURLSet:nil];
+            return;
+        }
+        [facade setAnisetteURL:url completion:^(NSString* _Nullable effectiveURL) {
+            [handler.server anisetteURLSet:effectiveURL];
+        }];
     });
 }
 

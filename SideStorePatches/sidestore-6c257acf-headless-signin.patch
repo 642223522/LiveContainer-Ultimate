@@ -11,7 +11,7 @@ index c426783..3df5f16 100644
      
      private var portalProxy: DeveloperPortalProxyWithAuth {
          DeveloperPortalProxy.shared as! DeveloperPortalProxyWithAuth
-@@ -217,3 +219,325 @@ fileprivate extension DatabaseManager {
+@@ -217,3 +219,360 @@ fileprivate extension DatabaseManager {
          }
      }
  }
@@ -282,6 +282,10 @@ index c426783..3df5f16 100644
 +                }.sorted { ($0["expiration"] as? Double ?? 0) < ($1["expiration"] as? Double ?? 0) },
 +                "remainingAppIDs": remaining,
 +                "appIDs": appIDs,
++                // Custom v31: guest's own defaults readback; host
++                // plist writes get overwritten by the guest's
++                // cfprefsd cache, so this is the truth for display.
++                "menuAnisetteURL": UserDefaults.standard.string(forKey: "menuAnisetteURL") ?? "",
 +            ]
 +            if let data = try? JSONSerialization.data(withJSONObject: payload),
 +               let json = String(data: data, encoding: .utf8) {
@@ -289,6 +293,20 @@ index c426783..3df5f16 100644
 +            } else {
 +                completion(nil)
 +            }
++        }
++    }
++
++    // Custom v31: set Anisette node through the guest's own
++    // UserDefaults so cfprefsd stays consistent (host writing the
++    // guest plist directly was overwritten on guest flush and the
++    // selection reverted to SideStore (New) on re-entry).
++    @objc(setAnisetteURL:completion:)
++    public static func setAnisetteURL(_ url: String,
++                                      completion: @escaping (String?) -> Void) {
++        DispatchQueue.main.async {
++            UserDefaults.standard.set(url, forKey: "menuAnisetteURL")
++            UserDefaults.standard.synchronize()
++            completion(UserDefaults.standard.string(forKey: "menuAnisetteURL"))
 +        }
 +    }
 +
@@ -314,7 +332,24 @@ index c426783..3df5f16 100644
 +            completion("安装文件不存在：\(fileName)")
 +            return
 +        }
-+        DispatchQueue.main.async {
++        // Custom v31: headless guest may touch CertificateManager
++        // before keychain is readable, caching a nil active cert
++        // ("Active certificate is missing" on every install).
++        // Reload explicitly with retries + warm the auth session
++        // like refresh/login do, then install.
++        Task { @MainActor in
++            var loaded = CertificateManager.shared.activeCertificate != nil
++            for _ in 0..<4 where !loaded {
++                loaded = ((try? CertificateManager.shared.loadActiveCertificate()) ?? nil) != nil
++                if !loaded { try? await Task.sleep(nanoseconds: 1_000_000_000) }
++            }
++            if CertificateManager.shared.activeCertificate == nil {
++                _ = try? CertificateManager.shared.loadActiveCertificate()
++            }
++            guard CertificateManager.shared.activeCertificate != nil else {
++                completion("活动证书未加载：请先打开内嵌 SideStore 确认已登录，或在签名页重新登录后再装")
++                return
++            }
 +            let group = AppManager.shared.install(.url(fileURL), presentingViewController: nil) { result in
 +                switch result {
 +                case .success(let installedApp):

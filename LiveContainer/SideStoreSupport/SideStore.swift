@@ -80,6 +80,12 @@ public enum LCSideStoreAppsClient {
                                   progress: @escaping (Double) -> Void = { _ in }) async throws {
         try await RefreshHandler.shared.startInstallIPA(fileName: fileName, progress: progress)
     }
+
+    /// Custom v31: set Anisette node via guest UserDefaults;
+    /// returns the guest's effective value after the set.
+    public static func setAnisetteURL(_ url: String) async throws -> String {
+        try await RefreshHandler.shared.startSetAnisetteURL(url)
+    }
 }
 
 public enum LCHeadlessSignInClient {
@@ -110,6 +116,7 @@ class RefreshHandler: NSObject, RefreshServer {
     var launchContinuation: UnsafeContinuation<(), any Error>? = nil
     // Custom v30
     var signedAppsContinuation: UnsafeContinuation<String, any Error>? = nil
+    var anisetteContinuation: UnsafeContinuation<String, any Error>? = nil
     var installContinuation: UnsafeContinuation<(), any Error>? = nil
     var installProgressHandler: ((Double) -> Void)? = nil
     var progress: Progress? = nil
@@ -413,6 +420,36 @@ class RefreshHandler: NSObject, RefreshServer {
                 self.installContinuation = nil
                 pending.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "ID 签名安装超时（15 分钟无响应），请打开内嵌 SideStore 查看"]))
             }
+        }
+    }
+
+    // Custom v31: Anisette node set through guest defaults.
+    func startSetAnisetteURL(_ url: String) async throws -> String {
+        if anisetteContinuation != nil {
+            throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "已有节点切换在进行中"])
+        }
+        try await ensureSideStoreLaunched()
+        guard let client else {
+            throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "内嵌 SideStore 未就绪"])
+        }
+        return try await withUnsafeThrowingContinuation { (continuation: UnsafeContinuation<String, any Error>) in
+            anisetteContinuation = continuation
+            client.setAnisetteURL(url)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+                guard let self, let pending = self.anisetteContinuation else { return }
+                self.anisetteContinuation = nil
+                pending.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "切换节点超时"]))
+            }
+        }
+    }
+
+    func anisetteURLSet(_ url: String?) {
+        guard let continuation = anisetteContinuation else { return }
+        anisetteContinuation = nil
+        if let url, !url.isEmpty {
+            continuation.resume(returning: url)
+        } else {
+            continuation.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "内嵌 SideStore 缺少节点设置入口"]))
         }
     }
 
