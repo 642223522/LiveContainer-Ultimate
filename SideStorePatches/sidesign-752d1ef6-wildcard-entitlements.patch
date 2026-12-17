@@ -1,7 +1,7 @@
 diff --git a/Sources/CodeSigning/CodeSignerAPI.swift b/Sources/CodeSigning/CodeSignerAPI.swift
 --- a/Sources/CodeSigning/CodeSignerAPI.swift
 +++ b/Sources/CodeSigning/CodeSignerAPI.swift
-@@ -137,4 +137,38 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
+@@ -137,4 +137,40 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
              }
  
 +            // Custom v32: purchased/shared certificates usually carry a
@@ -35,7 +35,9 @@ diff --git a/Sources/CodeSigning/CodeSignerAPI.swift b/Sources/CodeSigning/CodeS
 +                where matchedProfile.entitlements[key] != nil
 +                    && key != "application-identifier"
 +                    && key != "com.apple.developer.team-identifier" {
-+                    filteredEntitlements[key] = value
++                    if let sendableValue = value as? any Sendable {
++                        filteredEntitlements[key] = sendableValue
++                    }
 +                }
 +            }
              verboseLog("[SideSign] Filtered entitlements for signing: \(filteredEntitlements)")
