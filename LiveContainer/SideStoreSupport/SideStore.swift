@@ -86,6 +86,15 @@ public enum LCSideStoreAppsClient {
     public static func setAnisetteURL(_ url: String) async throws -> String {
         try await RefreshHandler.shared.startSetAnisetteURL(url)
     }
+
+    /// Custom v32: p12 certificate signing in the guest. Options
+    /// JSON carries inbox file names + edits + action; the
+    /// certificate password transits local XPC once, never logged.
+    /// Returns the guest result JSON string.
+    public static func certSign(optionsJSON: String,
+                                progress: @escaping (String) -> Void = { _ in }) async throws -> String {
+        try await RefreshHandler.shared.startCertSign(optionsJSON: optionsJSON, progress: progress)
+    }
 }
 
 public enum LCHeadlessSignInClient {
@@ -119,6 +128,9 @@ class RefreshHandler: NSObject, RefreshServer {
     var anisetteContinuation: UnsafeContinuation<String, any Error>? = nil
     var installContinuation: UnsafeContinuation<(), any Error>? = nil
     var installProgressHandler: ((Double) -> Void)? = nil
+    // Custom v32
+    var certSignContinuation: UnsafeContinuation<String, any Error>? = nil
+    var certSignProgressHandler: ((String) -> Void)? = nil
     var progress: Progress? = nil
     var listener: NSXPCListener? = nil
     var sideStorePid: Int32 = 0
@@ -464,6 +476,44 @@ class RefreshHandler: NSObject, RefreshServer {
             continuation.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: error]))
         } else {
             continuation.resume()
+        }
+    }
+
+    // Custom v32: p12 certificate signing. Files must already sit
+    // in guest Documents/LCCertSignInbox (host copies them there);
+    // signed output lands in guest Documents/LCCertSignOutbox.
+    func startCertSign(optionsJSON: String, progress: @escaping (String) -> Void) async throws -> String {
+        if c != nil || signInContinuation != nil || installContinuation != nil || certSignContinuation != nil {
+            throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "已有刷新、登录、安装或签名任务在进行中"])
+        }
+        try await ensureSideStoreLaunched()
+        guard let client else {
+            throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "内嵌 SideStore 未就绪"])
+        }
+        certSignProgressHandler = progress
+        defer { certSignProgressHandler = nil }
+        return try await withUnsafeThrowingContinuation { (continuation: UnsafeContinuation<String, any Error>) in
+            certSignContinuation = continuation
+            client.certSign(withOptionsJSON: optionsJSON)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1800) { [weak self] in
+                guard let self, let pending = self.certSignContinuation else { return }
+                self.certSignContinuation = nil
+                pending.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "证书签名超时（30 分钟无响应）"]))
+            }
+        }
+    }
+
+    func certSignProgress(_ stage: String) {
+        certSignProgressHandler?(stage)
+    }
+
+    func certSignFinished(_ resultJSON: String?) {
+        guard let continuation = certSignContinuation else { return }
+        certSignContinuation = nil
+        if let resultJSON {
+            continuation.resume(returning: resultJSON)
+        } else {
+            continuation.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "内嵌 SideStore 缺少证书签名入口"]))
         }
     }
 }

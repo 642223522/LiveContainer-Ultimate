@@ -34,6 +34,10 @@ echo "==> Applying SideSign memory entitlement retention patch"
 git -C "$TARGET_DIR/Dependencies/SideSign" apply --check "$SCRIPT_DIR/sidesign-752d1ef6-keep-memory-entitlements.patch"
 git -C "$TARGET_DIR/Dependencies/SideSign" apply "$SCRIPT_DIR/sidesign-752d1ef6-keep-memory-entitlements.patch"
 
+echo "==> Applying SideSign wildcard-profile entitlements patch (custom v32 p12 signing)"
+git -C "$TARGET_DIR/Dependencies/SideSign" apply --check "$SCRIPT_DIR/sidesign-752d1ef6-wildcard-entitlements.patch"
+git -C "$TARGET_DIR/Dependencies/SideSign" apply "$SCRIPT_DIR/sidesign-752d1ef6-wildcard-entitlements.patch"
+
 ACTUAL_MINIMUXER="$(git -C "$TARGET_DIR/Dependencies/minimuxer" rev-parse HEAD)"
 echo "==> minimuxer HEAD: $ACTUAL_MINIMUXER"
 if [ "$ACTUAL_MINIMUXER" != "$EXPECTED_MINIMUXER_COMMIT" ]; then
@@ -64,6 +68,10 @@ git -C "$TARGET_DIR" apply "$SCRIPT_DIR/sidestore-6c257acf-remove-sources-tabs.p
 echo "==> Applying SideStore headless sign-in facade patch (custom v21)"
 git -C "$TARGET_DIR" apply --check "$SCRIPT_DIR/sidestore-6c257acf-headless-signin.patch"
 git -C "$TARGET_DIR" apply "$SCRIPT_DIR/sidestore-6c257acf-headless-signin.patch"
+
+echo "==> Applying SideStore p12 certificate-signing facade patch (custom v32)"
+git -C "$TARGET_DIR" apply --check "$SCRIPT_DIR/sidestore-6c257acf-certsign.patch"
+git -C "$TARGET_DIR" apply "$SCRIPT_DIR/sidestore-6c257acf-certsign.patch"
 
 echo "==> Verifying applied diffs"
 git -C "$TARGET_DIR/Dependencies/SideSign" diff --stat

@@ -313,7 +313,11 @@ struct LCGitHubReleasesView: View {
             Button("安装到容器".loc) {
                 installDownloaded()
             }
-            Button("导出保存".loc) {
+            // Custom v32: hand the IPA to the 证书签名 tab.
+            Button("移动到p12签名".loc) {
+                moveToCertSign()
+            }
+            Button("保存本地".loc) {
                 exportDownloaded()
             }
             Button("lc.common.cancel".loc, role: .cancel) {
@@ -440,6 +444,32 @@ struct LCGitHubReleasesView: View {
             // Auto-delete the downloaded temp copy after export.
             try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
             showToast("临时文件已删除".loc)
+        }
+    }
+
+    // Custom v32: move the downloaded IPA into the cert-signing
+    // inbox and jump to the 证书签名 tab.
+    private func moveToCertSign() {
+        guard let fileURL = downloadedFile else { return }
+        downloadedFile = nil
+        let fm = FileManager.default
+        let inbox = LCPath.docPath.appendingPathComponent("CertSignInbox", isDirectory: true)
+        try? fm.createDirectory(at: inbox, withIntermediateDirectories: true)
+        let destination = inbox.appendingPathComponent(fileURL.lastPathComponent)
+        try? fm.removeItem(at: destination)
+        do {
+            try fm.moveItem(at: fileURL, to: destination)
+            try? fm.removeItem(at: fileURL.deletingLastPathComponent())
+        } catch {
+            showToast("移动失败：\(error.localizedDescription)")
+            return
+        }
+        showToast("已移动到p12签名".loc)
+        onInstallChosen()
+        dismiss()
+        DataManager.shared.model.selectedTab = .certSign
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            NotificationCenter.default.post(name: .LCCertSignImportIPA, object: nil)
         }
     }
 

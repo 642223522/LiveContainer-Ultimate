@@ -31,6 +31,12 @@ struct LCTabView: View {
                     Label("容器".loc, systemImage: "square.stack.3d.up.fill")
                 }
                 .tag(LCTabIdentifier.apps)
+            // Custom v32: 证书签名 tab between 容器 and 插件.
+            LCCertSignView()
+                .tabItem {
+                    Label("证书签名", systemImage: "checkmark.seal")
+                }
+                .tag(LCTabIdentifier.certSign)
             if DataManager.shared.model.multiLCStatus != 2 {
                 LCTweaksView()
                     .tabItem{

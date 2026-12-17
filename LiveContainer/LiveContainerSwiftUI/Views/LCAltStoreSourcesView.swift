@@ -2364,7 +2364,9 @@ private struct LCGitHubHomeSectionView: View {
             titleVisibility: .visible
         ) {
             Button("安装到容器".loc) { installDownloaded() }
-            Button("导出保存".loc) { exportDownloaded() }
+            // Custom v32: hand the IPA to the 证书签名 tab.
+            Button("移动到p12签名".loc) { moveToCertSign() }
+            Button("保存本地".loc) { exportDownloaded() }
             Button("lc.common.cancel".loc, role: .cancel) { discardDownloaded() }
         } message: {
             Text(downloadedFile?.lastPathComponent ?? "")
@@ -2485,6 +2487,33 @@ private struct LCGitHubHomeSectionView: View {
         LCExportPresenter.export(urls: [fileURL]) {
             try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
             showToast("临时文件已删除".loc)
+        }
+    }
+
+    // Custom v32: move the downloaded IPA into the cert-signing
+    // inbox and jump to the 证书签名 tab, which adopts it as the
+    // project. No sources inside the cert module; the store is
+    // the only download route.
+    private func moveToCertSign() {
+        guard let fileURL = downloadedFile else { return }
+        downloadedFile = nil
+        let fm = FileManager.default
+        let inbox = LCPath.docPath.appendingPathComponent("CertSignInbox", isDirectory: true)
+        try? fm.createDirectory(at: inbox, withIntermediateDirectories: true)
+        let destination = inbox.appendingPathComponent(fileURL.lastPathComponent)
+        try? fm.removeItem(at: destination)
+        do {
+            try fm.moveItem(at: fileURL, to: destination)
+            try? fm.removeItem(at: fileURL.deletingLastPathComponent())
+        } catch {
+            showToast("移动失败：\(error.localizedDescription)")
+            return
+        }
+        showToast("已移动到p12签名".loc)
+        onInstallChosen()
+        DataManager.shared.model.selectedTab = .certSign
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            NotificationCenter.default.post(name: .LCCertSignImportIPA, object: nil)
         }
     }
 

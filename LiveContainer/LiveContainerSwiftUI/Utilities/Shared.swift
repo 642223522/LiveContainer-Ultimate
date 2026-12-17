@@ -294,6 +294,8 @@ extension NSNotification {
 public enum LCTabIdentifier: Hashable {
     case sources
     case apps
+    // Custom v32: p12 certificate signing tab.
+    case certSign
     case tweaks
     case settings
 }

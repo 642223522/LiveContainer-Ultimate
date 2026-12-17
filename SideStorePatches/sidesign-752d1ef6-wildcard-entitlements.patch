@@ -1,0 +1,27 @@
+diff --git a/Sources/CodeSigning/CodeSignerAPI.swift b/Sources/CodeSigning/CodeSignerAPI.swift
+--- a/Sources/CodeSigning/CodeSignerAPI.swift
++++ b/Sources/CodeSigning/CodeSignerAPI.swift
+@@ -137,4 +137,23 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
+             }
+ 
++            // Custom v32: purchased/shared certificates usually carry a
++            // wildcard provisioning profile (application-identifier
++            // TEAM.*). Signing entitlements must name the concrete app,
++            // otherwise installd rejects the app. Substitute the app's
++            // bundle identifier wherever the profile used a wildcard.
++            // Explicit (free-team) profiles contain no wildcard and are
++            // untouched.
++            if let appID = filteredEntitlements["application-identifier"] as? String,
++               appID.contains("*") {
++                filteredEntitlements["application-identifier"] =
++                    matchedProfile.teamIdentifier + "." + app.bundleIdentifier
++            }
++            if let groups = filteredEntitlements["keychain-access-groups"] as? [String] {
++                filteredEntitlements["keychain-access-groups"] = groups.map { group in
++                    group.contains("*")
++                        ? matchedProfile.teamIdentifier + "." + app.bundleIdentifier
++                        : group
++                }
++            }
+             verboseLog("[SideSign] Filtered entitlements for signing: \(filteredEntitlements)")
+ 

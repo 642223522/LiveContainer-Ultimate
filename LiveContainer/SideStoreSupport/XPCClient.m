@@ -35,6 +35,10 @@
 // Custom v31: Anisette node set via guest UserDefaults.
 + (void)setAnisetteURL:(NSString*)url
             completion:(void (^)(NSString* _Nullable effectiveURL))completion;
+// Custom v32: p12 certificate signing facade.
++ (void)certSignWithOptionsJSON:(NSString*)optionsJSON
+                       progress:(void (^)(NSString* stage))progress
+                     completion:(void (^)(NSString* _Nullable resultJSON))completion;
 @end
 
 static LiveProcessSideStoreHandler* handler = nil;
@@ -196,6 +200,28 @@ void installSideStoreHooks(void);
         [facade setAnisetteURL:url completion:^(NSString* _Nullable effectiveURL) {
             [handler.server anisetteURLSet:effectiveURL];
         }];
+    });
+}
+
+// Custom v32: p12 certificate signing through the guest facade.
+- (void)certSignWithOptionsJSON:(NSString*)optionsJSON {
+    if(!handler) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        Class facade = NSClassFromString(@"LCHeadlessSignIn");
+        SEL entry = @selector(certSignWithOptionsJSON:progress:completion:);
+        if(!facade || ![facade respondsToSelector:entry]) {
+            [handler.server certSignFinished:@"{\"ok\":false,\"error\":\"内嵌 SideStore 缺少证书签名入口\"}"]; 
+            return;
+        }
+        [facade certSignWithOptionsJSON:optionsJSON
+                               progress:^(NSString* stage) {
+                                   [handler.server certSignProgress:stage];
+                               }
+                             completion:^(NSString* _Nullable resultJSON) {
+                                 [handler.server certSignFinished:resultJSON];
+                             }];
     });
 }
 

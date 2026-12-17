@@ -25,6 +25,9 @@ __attribute__((swift_attr("@Sendable")))
 - (void)anisetteURLSet:(NSString*)url;
 - (void)installProgress:(double)value;
 - (void)installFinished:(NSString*)error;
+// Custom v32: p12 certificate signing stage + result JSON.
+- (void)certSignProgress:(NSString*)stage;
+- (void)certSignFinished:(NSString*)resultJSON;
 - (void)onConnection:(NSXPCConnection*)connection;
 - (void)finishedLaunching;
 - (void)addNotificationRequest:(UNNotificationRequest*)request;
@@ -42,6 +45,11 @@ __attribute__((swift_attr("@Sendable")))
 - (void)installIPAWithFileName:(NSString*)fileName;
 // Custom v31: set Anisette node via guest UserDefaults (cfprefsd-safe).
 - (void)setAnisetteURL:(NSString*)url;
+// Custom v32: p12 certificate signing. Options JSON carries file
+// names (host copied IPA/p12/provision into guest
+// Documents/LCCertSignInbox) + edits + action; the certificate
+// password transits local XPC once, never log it.
+- (void)certSignWithOptionsJSON:(NSString*)optionsJSON;
 @end
 
 @interface LiveProcessSideStoreHandler : NSObject
