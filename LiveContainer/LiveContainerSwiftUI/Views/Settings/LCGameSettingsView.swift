@@ -17,12 +17,20 @@ import UniformTypeIdentifiers
 final class LCExportPresenter: NSObject, UIDocumentPickerDelegate {
     private static var active: LCExportPresenter?
     private var onFinish: (() -> Void)?
+    // Custom v33: picked destination (nil = cancelled / no presenter)
+    private var onPick: (([URL]?) -> Void)?
 
-    static func export(urls: [URL], onFinish: (() -> Void)? = nil) {
+    static func export(urls: [URL], onPick: @escaping ([URL]?) -> Void) {
+        export(urls: urls, onFinish: nil, onPick: onPick)
+    }
+
+    static func export(urls: [URL], onFinish: (() -> Void)? = nil,
+                       onPick: (([URL]?) -> Void)? = nil) {
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
             .first(where: { $0.activationState == .foregroundActive }),
               let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+            onPick?(nil)
             onFinish?()
             return
         }
@@ -32,6 +40,7 @@ final class LCExportPresenter: NSObject, UIDocumentPickerDelegate {
         }
         let helper = LCExportPresenter()
         helper.onFinish = onFinish
+        helper.onPick = onPick
         active = helper
         let picker = UIDocumentPickerViewController(forExporting: urls, asCopy: true)
         picker.delegate = helper
@@ -39,17 +48,20 @@ final class LCExportPresenter: NSObject, UIDocumentPickerDelegate {
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        finish()
+        finish(picked: urls)
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-        finish()
+        finish(picked: nil)
     }
 
-    private func finish() {
+    private func finish(picked: [URL]?) {
         let callback = onFinish
+        let pick = onPick
         onFinish = nil
+        onPick = nil
         Self.active = nil
+        pick?(picked)
         callback?()
     }
 }

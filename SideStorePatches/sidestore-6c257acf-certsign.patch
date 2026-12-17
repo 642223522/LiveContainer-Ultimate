@@ -1,7 +1,7 @@
 diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthManager.swift
 --- a/SideStore/Core/Auth/AuthManager.swift
 +++ b/SideStore/Core/Auth/AuthManager.swift
-@@ -570,9 +570,178 @@
+@@ -570,9 +570,324 @@
              DispatchQueue.global(qos: .utility).async {
                  while !group.progress.isFinished && !group.progress.isCancelled {
                      Thread.sleep(forTimeInterval: 1)
@@ -74,9 +74,18 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +            progress("解包 IPA…")
 +            let appURL = try fm.unzipAppBundle(at: ipaURL, to: work)
 +
-+            progress("修改配置…")
-+            let willSign = (options["p12"] as? String)?.isEmpty == false
-+            let finalBundleID = try lcCertSignApplyConfig(appURL: appURL, options: options, stripSignature: willSign)
++            // Custom v33: already-signed output installing to
++            // desktop skips config edits and signing entirely.
++            let alreadySigned = options["alreadySigned"] as? Bool == true
++            let willSign = !alreadySigned && (options["p12"] as? String)?.isEmpty == false
++            let finalBundleID: String
++            if alreadySigned {
++                let info = try lcCertSignReadPlist(appURL.appendingPathComponent("Info.plist"))
++                finalBundleID = info?["CFBundleIdentifier"] as? String ?? ""
++            } else {
++                progress("修改配置…")
++                finalBundleID = try lcCertSignApplyConfig(appURL: appURL, options: options, inbox: inbox, stripSignature: willSign)
++            }
 +
 +            if let p12Name = options["p12"] as? String, !p12Name.isEmpty,
 +               let provisionName = options["provision"] as? String, !provisionName.isEmpty {
@@ -91,6 +100,12 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +                                   type: .organization)
 +                let signer = ALTSigner(team: team, certificate: certificate)
 +                try await signer.signApp(at: appURL, provisioningProfiles: [profile], progress: nil)
++            }
++
++            // Custom v33: 移除 Embedded toggle.
++            let config = options["config"] as? [String: Any] ?? [:]
++            if config["removeEmbedded"] as? Bool == true {
++                try? fm.removeItem(at: appURL.appendingPathComponent("embedded.mobileprovision"))
 +            }
 +
 +            if action == "installDesktop" {
@@ -119,7 +134,7 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +    // reseals; config-only exports keep the original signature
 +    // broken on purpose, matching 仅修改配置 semantics), and
 +    // returns the final main bundle identifier.
-+    private static func lcCertSignApplyConfig(appURL: URL, options: [String: Any], stripSignature: Bool) throws -> String {
++    private static func lcCertSignApplyConfig(appURL: URL, options: [String: Any], inbox: URL, stripSignature: Bool) throws -> String {
 +        let fm = FileManager.default
 +        let infoURL = appURL.appendingPathComponent("Info.plist")
 +        guard var info = try lcCertSignReadPlist(infoURL) else {
@@ -136,6 +151,25 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +        if let bundleID = options["bundleID"] as? String, !bundleID.isEmpty {
 +            finalBundleID = bundleID
 +            info["CFBundleIdentifier"] = bundleID
++        }
++        // Custom v33: project config toggles.
++        let config = options["config"] as? [String: Any] ?? [:]
++        if config["fileAccess"] as? Bool == true {
++            info["UIFileSharingEnabled"] = true
++            info["LSSupportsOpeningDocumentsInPlace"] = true
++        }
++        if config["removeJump"] as? Bool == true {
++            info.removeValue(forKey: "CFBundleURLTypes")
++        }
++        if config["gameMode"] as? Bool == true {
++            info["GCSupportsGameMode"] = true
++        }
++        if let minOS = config["minOS"] as? String, !minOS.isEmpty {
++            info["MinimumOSVersion"] = minOS
++        }
++        if config["removeWatch"] as? Bool == true {
++            try? fm.removeItem(at: appURL.appendingPathComponent("Watch"))
++            try? fm.removeItem(at: appURL.appendingPathComponent("WatchPlaceholder"))
 +        }
 +        try lcCertSignWritePlist(info, to: infoURL)
 +
@@ -166,7 +200,119 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +        if stripSignature {
 +            try? fm.removeItem(at: appURL.appendingPathComponent("_CodeSignature"))
 +        }
++        // Custom v33: dylib injection. Copy into Frameworks/;
++        // direct inject also appends LC_LOAD_DYLIB to the main
++        // executable (no LoadControl loader in this build, so
++        // direct-inject off means copy only).
++        if let plugins = options["plugins"] as? [String], !plugins.isEmpty {
++            let frameworks = appURL.appendingPathComponent("Frameworks", isDirectory: true)
++            try fm.createDirectory(at: frameworks, withIntermediateDirectories: true)
++            let directInject = config["directInject"] as? Bool ?? true
++            let executableName = info["CFBundleExecutable"] as? String ?? ""
++            for name in plugins {
++                let source = inbox.appendingPathComponent((name as NSString).lastPathComponent)
++                guard fm.fileExists(atPath: source.path) else { continue }
++                let destination = frameworks.appendingPathComponent((name as NSString).lastPathComponent)
++                try? fm.removeItem(at: destination)
++                try fm.copyItem(at: source, to: destination)
++                if directInject, !executableName.isEmpty {
++                    try lcCertSignInjectDylib(
++                        executable: appURL.appendingPathComponent(executableName),
++                        loadPath: "@executable_path/Frameworks/\((name as NSString).lastPathComponent)")
++                }
++            }
++        }
 +        return finalBundleID
++    }
++
++    // Append an LC_LOAD_DYLIB command to every 64-bit slice if
++    // header slack (before first section) allows; honest error
++    // when there is no room or the dylib is already loaded.
++    private static func lcCertSignInjectDylib(executable: URL, loadPath: String) throws {
++        var bytes = [UInt8](try Data(contentsOf: executable))
++        func u32le(_ offset: Int) -> UInt32 {
++            UInt32(bytes[offset]) | (UInt32(bytes[offset + 1]) << 8) |
++            (UInt32(bytes[offset + 2]) << 16) | (UInt32(bytes[offset + 3]) << 24)
++        }
++        func u32be(_ offset: Int) -> UInt32 {
++            (UInt32(bytes[offset]) << 24) | (UInt32(bytes[offset + 1]) << 16) |
++            (UInt32(bytes[offset + 2]) << 8) | UInt32(bytes[offset + 3])
++        }
++        func put32le(_ offset: Int, _ value: UInt32) {
++            bytes[offset] = UInt8(value & 0xff)
++            bytes[offset + 1] = UInt8((value >> 8) & 0xff)
++            bytes[offset + 2] = UInt8((value >> 16) & 0xff)
++            bytes[offset + 3] = UInt8((value >> 24) & 0xff)
++        }
++        guard bytes.count > 32 else {
++            throw NSError(domain: "LCCertSign", code: 2,
++                          userInfo: [NSLocalizedDescriptionKey: "主程序文件太小，无法注入插件"])
++        }
++        var slices: [Int] = []
++        if u32be(0) == 0xCAFEBABE {
++            let count = Int(u32be(4))
++            for index in 0..<count {
++                let entry = 8 + index * 20
++                guard entry + 20 <= bytes.count else { break }
++                slices.append(Int(u32be(entry + 8)))
++            }
++        } else {
++            slices = [0]
++        }
++        let pathBytes = [UInt8](loadPath.utf8)
++        let cmdSize = (24 + pathBytes.count + 1 + 7) & ~7
++        for slice in slices {
++            guard slice + 32 <= bytes.count, u32le(slice) == 0xFEEDFACF else { continue }
++            let ncmds = Int(u32le(slice + 16))
++            let sizeofcmds = Int(u32le(slice + 20))
++            var pos = slice + 32
++            var firstSectionOffset = Int.max
++            var alreadyLoaded = false
++            for _ in 0..<ncmds {
++                guard pos + 8 <= bytes.count else { break }
++                let cmd = u32le(pos)
++                let size = Int(u32le(pos + 4))
++                guard size >= 8, pos + size <= bytes.count else { break }
++                if cmd == 0x19, size >= 72 {  // LC_SEGMENT_64
++                    let nsects = Int(u32le(pos + 64))
++                    for section in 0..<nsects {
++                        let sectionPos = pos + 72 + section * 80
++                        guard sectionPos + 80 <= pos + size else { break }
++                        let offset = Int(u32le(sectionPos + 48))
++                        if offset > 0 { firstSectionOffset = min(firstSectionOffset, slice + offset) }
++                    }
++                }
++                if [0xC, 0x18, 0x1F, 0x80000018].contains(cmd), size >= 24 {
++                    let nameOffset = Int(u32le(pos + 8))
++                    if nameOffset < size {
++                        let nameStart = pos + nameOffset
++                        let nameEnd = min(pos + size, bytes.count)
++                        let existing = String(decoding: bytes[nameStart..<nameEnd].prefix { $0 != 0 }, as: UTF8.self)
++                        if existing == loadPath { alreadyLoaded = true }
++                    }
++                }
++                pos += size
++            }
++            if alreadyLoaded { continue }
++            let insertPos = slice + 32 + sizeofcmds
++            guard firstSectionOffset == Int.max || insertPos + cmdSize <= firstSectionOffset else {
++                throw NSError(domain: "LCCertSign", code: 3,
++                              userInfo: [NSLocalizedDescriptionKey: "主程序没有注入空间，插件 \((loadPath as NSString).lastPathComponent) 注入失败"])
++            }
++            for index in 0..<cmdSize { bytes[insertPos + index] = 0 }
++            put32le(insertPos, 0xC)  // LC_LOAD_DYLIB
++            put32le(insertPos + 4, UInt32(cmdSize))
++            put32le(insertPos + 8, 24)
++            put32le(insertPos + 12, 2)
++            put32le(insertPos + 16, 0x10000)
++            put32le(insertPos + 20, 0x10000)
++            for (index, byte) in pathBytes.enumerated() {
++                bytes[insertPos + 24 + index] = byte
++            }
++            put32le(slice + 16, UInt32(ncmds + 1))
++            put32le(slice + 20, UInt32(sizeofcmds + cmdSize))
++        }
++        try Data(bytes).write(to: executable, options: .atomic)
 +    }
 +
 +    private static func lcCertSignReadPlist(_ url: URL) throws -> [String: Any]? {

@@ -42,7 +42,9 @@ __attribute__((swift_attr("@Sendable")))
 // Custom v30: read-only signed-apps query + ID-sign install of a
 // file the host copied into guest Documents/LCInstallInbox.
 - (void)fetchSignedApps;
-- (void)installIPAWithFileName:(NSString*)fileName;
+// Custom v33: extensionChoice = AppExtensionCustomization raw
+// value (use-main-profile / keep-all / remove-all) or empty.
+- (void)installIPAWithFileName:(NSString*)fileName extensionChoice:(NSString*)extensionChoice;
 // Custom v31: set Anisette node via guest UserDefaults (cfprefsd-safe).
 - (void)setAnisetteURL:(NSString*)url;
 // Custom v32: p12 certificate signing. Options JSON carries file

@@ -30,6 +30,7 @@
 // Custom v30: signed-apps snapshot + ID-sign install.
 + (void)signedAppsWithCompletion:(void (^)(NSString* _Nullable json))completion;
 + (void)installIPAWithFileName:(NSString*)fileName
+               extensionChoice:(NSString*)extensionChoice
                       progress:(void (^)(double value))progress
                     completion:(void (^)(NSString* _Nullable error))completion;
 // Custom v31: Anisette node set via guest UserDefaults.
@@ -162,19 +163,21 @@ void installSideStoreHooks(void);
 }
 
 // Custom v30: ID-sign install; file already copied by host into
-// guest Documents/LCInstallInbox.
-- (void)installIPAWithFileName:(NSString*)fileName {
+// guest Documents/LCInstallInbox. Custom v33: extensionChoice
+// carries the host keep/remove-extensions prompt result.
+- (void)installIPAWithFileName:(NSString*)fileName extensionChoice:(NSString*)extensionChoice {
     if(!handler) {
         return;
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         Class facade = NSClassFromString(@"LCHeadlessSignIn");
-        SEL entry = @selector(installIPAWithFileName:progress:completion:);
+        SEL entry = @selector(installIPAWithFileName:extensionChoice:progress:completion:);
         if(!facade || ![facade respondsToSelector:entry]) {
             [handler.server installFinished:@"内嵌 SideStore 缺少 ID 签名安装入口，请打开内嵌 SideStore 安装"];
             return;
         }
         [facade installIPAWithFileName:fileName
+                       extensionChoice:extensionChoice ?: @""
                               progress:^(double value) {
                                   [handler.server installProgress:value];
                               }

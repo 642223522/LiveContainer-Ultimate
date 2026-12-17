@@ -76,9 +76,18 @@ public enum LCSideStoreAppsClient {
         try await RefreshHandler.shared.startFetchSignedApps()
     }
 
+    /// Custom v33: extensionChoice = AppExtensionCustomization
+    /// raw value from the host prompt ("" = guest default).
+    /// Returns true when install was submitted to the system but
+    /// the completion callback never came (self-overwrite: iOS
+    /// finishes replacing LC only after LC exits).
+    @discardableResult
     public static func installIPA(fileName: String,
-                                  progress: @escaping (Double) -> Void = { _ in }) async throws {
-        try await RefreshHandler.shared.startInstallIPA(fileName: fileName, progress: progress)
+                                  extensionChoice: String = "",
+                                  progress: @escaping (Double) -> Void = { _ in }) async throws -> Bool {
+        try await RefreshHandler.shared.startInstallIPA(fileName: fileName,
+                                                        extensionChoice: extensionChoice,
+                                                        progress: progress)
     }
 
     /// Custom v31: set Anisette node via guest UserDefaults;
@@ -126,8 +135,10 @@ class RefreshHandler: NSObject, RefreshServer {
     // Custom v30
     var signedAppsContinuation: UnsafeContinuation<String, any Error>? = nil
     var anisetteContinuation: UnsafeContinuation<String, any Error>? = nil
-    var installContinuation: UnsafeContinuation<(), any Error>? = nil
+    var installContinuation: UnsafeContinuation<Bool, any Error>? = nil
     var installProgressHandler: ((Double) -> Void)? = nil
+    // Custom v33: >=98% watchdog (self-overwrite completion hang).
+    var installNearDoneWorkItem: DispatchWorkItem? = nil
     // Custom v32
     var certSignContinuation: UnsafeContinuation<String, any Error>? = nil
     var certSignProgressHandler: ((String) -> Void)? = nil
@@ -414,7 +425,8 @@ class RefreshHandler: NSObject, RefreshServer {
 
     // Custom v30: ID-sign install. File must already sit in guest
     // Documents/LCInstallInbox (host copies it there).
-    func startInstallIPA(fileName: String, progress: @escaping (Double) -> Void) async throws {
+    func startInstallIPA(fileName: String, extensionChoice: String,
+                         progress: @escaping (Double) -> Void) async throws -> Bool {
         if c != nil || signInContinuation != nil || installContinuation != nil {
             throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "已有刷新、登录或安装任务在进行中"])
         }
@@ -424,9 +436,9 @@ class RefreshHandler: NSObject, RefreshServer {
         }
         installProgressHandler = progress
         defer { installProgressHandler = nil }
-        try await withUnsafeThrowingContinuation { (continuation: UnsafeContinuation<(), any Error>) in
+        return try await withUnsafeThrowingContinuation { (continuation: UnsafeContinuation<Bool, any Error>) in
             installContinuation = continuation
-            client.installIPA(withFileName: fileName)
+            client.installIPA(withFileName: fileName, extensionChoice: extensionChoice)
             DispatchQueue.main.asyncAfter(deadline: .now() + 900) { [weak self] in
                 guard let self, let pending = self.installContinuation else { return }
                 self.installContinuation = nil
@@ -467,15 +479,32 @@ class RefreshHandler: NSObject, RefreshServer {
 
     func installProgress(_ value: Double) {
         installProgressHandler?(value)
+        // Custom v33: at >=98% the IPA is with installd; if the
+        // completion callback does not arrive in 90s (installing
+        // over the running LC itself: iOS waits for LC to exit),
+        // finish as "submitted to system" instead of spinning
+        // until the 15-minute timeout.
+        if value >= 0.98, installContinuation != nil, installNearDoneWorkItem == nil {
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, let pending = self.installContinuation else { return }
+                self.installContinuation = nil
+                self.installNearDoneWorkItem = nil
+                pending.resume(returning: true)
+            }
+            installNearDoneWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 90, execute: item)
+        }
     }
 
     func installFinished(_ error: String?) {
         guard let continuation = installContinuation else { return }
         installContinuation = nil
+        installNearDoneWorkItem?.cancel()
+        installNearDoneWorkItem = nil
         if let error {
             continuation.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: error]))
         } else {
-            continuation.resume()
+            continuation.resume(returning: false)
         }
     }
 

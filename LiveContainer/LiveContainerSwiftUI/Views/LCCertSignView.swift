@@ -2,7 +2,7 @@
 //  LCCertSignView.swift
 //  LiveContainerSwiftUI
 //
-//  Custom v32: p12 certificate signing tab （证书签名）, phase 1.
+//  Custom v32/v33: p12 certificate signing tab （证书签名）.
 //  Import a purchased/shared p12 + mobileprovision, pick an IPA
 //  (file, or handed over from the store download dialog), edit
 //  app name / Bundle ID, sign in the embedded SideStore guest
@@ -179,6 +179,8 @@ enum LCCertSignIPAPeek {
         var appName: String
         var bundleID: String
         var version: String
+        // Custom v33: PlugIns/*.appex count (ID-install prompt).
+        var extensionCount: Int = 0
     }
 
     static func peek(_ url: URL) -> Info? {
@@ -218,6 +220,7 @@ enum LCCertSignIPAPeek {
         }
 
         var pos = 0
+        var extensionNames = Set<String>()
         var found: (method: Int, compressed: UInt64, uncompressed: UInt64, localOffset: UInt64)? = nil
         for _ in 0..<entryCount {
             guard pos + 46 <= cd.count,
@@ -237,7 +240,12 @@ enum LCCertSignIPAPeek {
             if parts.count == 3, parts[0] == "Payload",
                parts[1].hasSuffix(".app"), parts[2] == "Info.plist" {
                 found = (method, compressed, uncompressed, localOffset)
-                break
+            }
+            // Custom v33: count Payload/<App>.app/PlugIns/<X>.appex
+            if parts.count >= 5, parts[0] == "Payload",
+               parts[1].hasSuffix(".app"), parts[2] == "PlugIns",
+               parts[3].hasSuffix(".appex") {
+                extensionNames.insert(String(parts[3]))
             }
             pos = nameStart + nameLength + extraLength + commentLength
         }
@@ -266,7 +274,8 @@ enum LCCertSignIPAPeek {
         return Info(
             appName: (dict["CFBundleDisplayName"] as? String) ?? (dict["CFBundleName"] as? String) ?? "",
             bundleID: dict["CFBundleIdentifier"] as? String ?? "",
-            version: dict["CFBundleShortVersionString"] as? String ?? ""
+            version: dict["CFBundleShortVersionString"] as? String ?? "",
+            extensionCount: extensionNames.count
         )
     }
 
@@ -284,99 +293,262 @@ enum LCCertSignIPAPeek {
     }
 }
 
+// MARK: - Persistent projects / outputs (Custom v33)
+//
+// LCSign-style layout: 项目 (imported IPAs, kept across launches,
+// multiple at once) -> 项目详情 (edit / inject / config / sign)
+// -> 应用 (signed or config-only outputs, kept) -> install to
+// desktop or container, share/export, delete. 设置 holds the
+// certificate import/manage/detail. Floating pill switches the
+// three sections, mirroring the container tab's floating buttons.
+
+struct LCCertSignProject: Identifiable, Codable {
+    var id: String
+    var fileName: String
+    var appName: String
+    var bundleID: String
+    var version: String
+    var addedAt: TimeInterval
+    // Edits / config (persisted per project)
+    var editName: String = ""
+    var editBundleID: String = ""
+    var outputTIPA: Bool = false
+    var plugins: [String] = []
+    var fileAccess: Bool = false
+    var removeJump: Bool = false
+    var directInject: Bool = true
+    var removeWatch: Bool = false
+    var removeEmbedded: Bool = false
+    var newPluginFirst: Bool = false
+    var gameMode: Bool = false
+    var minOS: String = ""
+    var certID: String? = nil
+}
+
+struct LCCertSignOutput: Identifiable, Codable {
+    var id: String
+    var fileName: String
+    var appName: String
+    var bundleID: String
+    var version: String
+    var createdAt: TimeInterval
+    var certName: String  // "" = 仅修改配置（不签名）
+    var sourceProjectID: String
+}
+
+enum LCCertSignStore {
+    static var root: URL {
+        LCPath.docPath.appendingPathComponent("CertSign", isDirectory: true)
+    }
+    static var projectsDir: URL { root.appendingPathComponent("Projects", isDirectory: true) }
+    static var outputsDir: URL { root.appendingPathComponent("Outputs", isDirectory: true) }
+
+    static func projectDir(_ id: String) -> URL {
+        projectsDir.appendingPathComponent(id, isDirectory: true)
+    }
+    static func projectIPA(_ project: LCCertSignProject) -> URL {
+        projectDir(project.id).appendingPathComponent(project.fileName)
+    }
+    static func projectPluginsDir(_ id: String) -> URL {
+        projectDir(id).appendingPathComponent("Plugins", isDirectory: true)
+    }
+    static func outputURL(_ output: LCCertSignOutput) -> URL {
+        outputsDir.appendingPathComponent(output.fileName)
+    }
+
+    static func loadProjects() -> [LCCertSignProject] {
+        loadMetas(in: projectsDir, metaName: "meta.json")
+            .sorted { $0.addedAt > $1.addedAt }
+    }
+    static func loadOutputs() -> [LCCertSignOutput] {
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: outputsDir, includingPropertiesForKeys: nil) else { return [] }
+        return items.filter { $0.pathExtension == "json" }
+            .compactMap { url -> LCCertSignOutput? in
+                guard let data = try? Data(contentsOf: url) else { return nil }
+                return try? JSONDecoder().decode(LCCertSignOutput.self, from: data)
+            }
+            .sorted { $0.createdAt > $1.createdAt }
+    }
+    private static func loadMetas(in dir: URL, metaName: String) -> [LCCertSignProject] {
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: nil) else { return [] }
+        return items.compactMap { sub -> LCCertSignProject? in
+            let meta = sub.appendingPathComponent(metaName)
+            guard let data = try? Data(contentsOf: meta) else { return nil }
+            return try? JSONDecoder().decode(LCCertSignProject.self, from: data)
+        }
+    }
+    static func saveProject(_ project: LCCertSignProject) {
+        let dir = projectDir(project.id)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(project) {
+            try? data.write(to: dir.appendingPathComponent("meta.json"), options: .atomic)
+        }
+    }
+    static func saveOutput(_ output: LCCertSignOutput) {
+        try? FileManager.default.createDirectory(at: outputsDir, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(output) {
+            try? data.write(to: outputsDir.appendingPathComponent("\(output.id).json"), options: .atomic)
+        }
+    }
+    static func deleteProject(_ project: LCCertSignProject) {
+        try? FileManager.default.removeItem(at: projectDir(project.id))
+    }
+    static func deleteOutput(_ output: LCCertSignOutput) {
+        try? FileManager.default.removeItem(at: outputURL(output))
+        try? FileManager.default.removeItem(at: outputsDir.appendingPathComponent("\(output.id).json"))
+    }
+    static func fileSizeText(_ url: URL) -> String {
+        guard let size = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value else {
+            return ""
+        }
+        return ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+    }
+}
+
 // MARK: - Model
 
 @MainActor
 final class LCCertSignModel: ObservableObject {
+    enum Section: String, CaseIterable {
+        case projects = "项目"
+        case apps = "应用"
+        case settings = "设置"
+        var icon: String {
+            switch self {
+            case .projects: return "shippingbox"
+            case .apps: return "square.grid.2x2"
+            case .settings: return "gearshape"
+            }
+        }
+    }
+
+    @Published var section: Section = .projects
     @Published var certificates: [LCCertSignCertificate] = []
-    @Published var selectedCertID: String? = nil  // nil = 仅修改配置（不签名）
-    @Published var projectURL: URL? = nil
-    @Published var projectInfo: LCCertSignIPAPeek.Info? = nil
-    @Published var appName: String = ""
-    @Published var bundleID: String = ""
+    @Published var projects: [LCCertSignProject] = []
+    @Published var outputs: [LCCertSignOutput] = []
     @Published var stage: String? = nil
     @Published var resultMessage: String? = nil
 
-    var selectedCert: LCCertSignCertificate? {
-        certificates.first { $0.id == selectedCertID }
-    }
-
     var isBusy: Bool { stage != nil }
+
+    func reloadAll() {
+        certificates = LCCertSignKeychain.loadAll()
+        projects = LCCertSignStore.loadProjects()
+        outputs = LCCertSignStore.loadOutputs()
+        adoptStoreInboxIfNeeded()
+        adoptLegacyProjectIfNeeded()
+    }
 
     func reloadCertificates() {
         certificates = LCCertSignKeychain.loadAll()
-        if let selectedCertID, !certificates.contains(where: { $0.id == selectedCertID }) {
-            self.selectedCertID = nil
-        }
-        if selectedCertID == nil, certificates.count == 1 {
-            selectedCertID = certificates[0].id
+    }
+
+    /// Import an IPA file as a persistent project (copy in).
+    @discardableResult
+    func importProject(from url: URL) -> LCCertSignProject? {
+        let fm = FileManager.default
+        let id = UUID().uuidString
+        let dir = LCCertSignStore.projectDir(id)
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let destination = dir.appendingPathComponent(url.lastPathComponent)
+            try fm.copyItem(at: url, to: destination)
+            let info = LCCertSignIPAPeek.peek(destination)
+            var project = LCCertSignProject(
+                id: id,
+                fileName: url.lastPathComponent,
+                appName: info?.appName ?? url.deletingPathExtension().lastPathComponent,
+                bundleID: info?.bundleID ?? "",
+                version: info?.version ?? "",
+                addedAt: Date().timeIntervalSince1970
+            )
+            project.editName = project.appName
+            project.editBundleID = project.bundleID
+            if certificates.count == 1 {
+                project.certID = certificates[0].id
+            }
+            LCCertSignStore.saveProject(project)
+            projects = LCCertSignStore.loadProjects()
+            return project
+        } catch {
+            resultMessage = "导入失败：\(error.localizedDescription)"
+            return nil
         }
     }
 
-    func setProject(_ url: URL) {
-        projectURL = url
-        projectInfo = LCCertSignIPAPeek.peek(url)
-        appName = projectInfo?.appName ?? ""
-        bundleID = projectInfo?.bundleID ?? ""
-    }
-
-    func clearProject() {
-        if let projectURL {
-            try? FileManager.default.removeItem(at: projectURL)
-        }
-        projectURL = nil
-        projectInfo = nil
-        appName = ""
-        bundleID = ""
-    }
-
-    /// Store hand-over: newest file in Documents/CertSignInbox
-    /// becomes the project (moved out of the inbox).
+    /// Store hand-over: every IPA in Documents/CertSignInbox
+    /// becomes a project (moved in, kept).
     func adoptStoreInboxIfNeeded() {
         let inbox = LCPath.docPath.appendingPathComponent("CertSignInbox", isDirectory: true)
         guard let items = try? FileManager.default.contentsOfDirectory(
-            at: inbox, includingPropertiesForKeys: [.contentModificationDateKey]),
-              !items.isEmpty else { return }
-        let newest = items.max {
-            let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            return a < b
+            at: inbox, includingPropertiesForKeys: nil), !items.isEmpty else { return }
+        for item in items where ["ipa", "tipa"].contains(item.pathExtension.lowercased()) {
+            if importProject(from: item) != nil {
+                try? FileManager.default.removeItem(at: item)
+            }
         }
-        guard let newest else { return }
-        let projectDir = LCPath.docPath.appendingPathComponent("CertSignProject", isDirectory: true)
-        try? FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
-        let destination = projectDir.appendingPathComponent(newest.lastPathComponent)
-        try? FileManager.default.removeItem(at: destination)
-        do {
-            try FileManager.default.moveItem(at: newest, to: destination)
-            setProject(destination)
-        } catch {
-            setProject(newest)
+        section = .projects
+    }
+
+    /// v32 kept a single project in CertSignProject/; adopt it.
+    private func adoptLegacyProjectIfNeeded() {
+        let legacy = LCPath.docPath.appendingPathComponent("CertSignProject", isDirectory: true)
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: legacy, includingPropertiesForKeys: nil), !items.isEmpty else { return }
+        for item in items where ["ipa", "tipa"].contains(item.pathExtension.lowercased()) {
+            if importProject(from: item) != nil {
+                try? FileManager.default.removeItem(at: item)
+            }
         }
     }
 
-    enum Action: String {
-        case installDesktop
-        case installContainer
-        case export
+    func updateProject(_ project: LCCertSignProject) {
+        LCCertSignStore.saveProject(project)
+        if let index = projects.firstIndex(where: { $0.id == project.id }) {
+            projects[index] = project
+        }
     }
 
-    func run(action: Action) async {
-        guard let projectURL, !isBusy else { return }
+    func deleteProject(_ project: LCCertSignProject) {
+        LCCertSignStore.deleteProject(project)
+        projects = LCCertSignStore.loadProjects()
+    }
+
+    func deleteOutput(_ output: LCCertSignOutput) {
+        LCCertSignStore.deleteOutput(output)
+        outputs = LCCertSignStore.loadOutputs()
+    }
+
+    // MARK: Sign / package
+
+    /// 修改并打包： sign (or config-only) in the guest, keep the
+    /// result in 应用. Returns true on success.
+    func package(project: LCCertSignProject) async -> Bool {
+        guard !isBusy else { return false }
+        let projectURL = LCCertSignStore.projectIPA(project)
         let fm = FileManager.default
-
-        // Space check: unzip + sign + zip needs roughly 3x IPA.
+        guard fm.fileExists(atPath: projectURL.path) else {
+            resultMessage = "项目文件不存在，可能已被删除"
+            return false
+        }
         if let size = ((try? fm.attributesOfItem(atPath: projectURL.path))?[.size] as? NSNumber)?.int64Value,
            let available = try? projectURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
                .volumeAvailableCapacityForImportantUsage,
            available < size * 3 {
             resultMessage = "存储空间不足：签名大约需要 IPA 大小的 3 倍可用空间"
-            return
+            return false
         }
+        let cert = certificates.first { $0.id == project.certID }
+        let ext = project.outputTIPA ? "tipa" : "ipa"
+        let base = projectURL.deletingPathExtension().lastPathComponent
+        let outputName = "\(base)-signed.\(ext)"
 
         stage = "准备文件…"
         defer { stage = nil }
-
         let guestInbox = LCPath.docPath
             .appendingPathComponent("SideStore", isDirectory: true)
             .appendingPathComponent("Documents", isDirectory: true)
@@ -385,30 +557,51 @@ final class LCCertSignModel: ObservableObject {
             .appendingPathComponent("SideStore", isDirectory: true)
             .appendingPathComponent("Documents", isDirectory: true)
             .appendingPathComponent("LCCertSignOutbox", isDirectory: true)
-
         var copied: [URL] = []
         defer { copied.forEach { try? fm.removeItem(at: $0) } }
 
         do {
             try fm.createDirectory(at: guestInbox, withIntermediateDirectories: true)
-            let ipaName = projectURL.lastPathComponent
-            let ipaCopy = guestInbox.appendingPathComponent(ipaName)
+            let ipaCopy = guestInbox.appendingPathComponent(project.fileName)
             try? fm.removeItem(at: ipaCopy)
             try fm.copyItem(at: projectURL, to: ipaCopy)
             copied.append(ipaCopy)
 
             var options: [String: Any] = [
-                "ipa": ipaName,
-                "action": action == .installDesktop ? "installDesktop" : "export",
-                "output": outputName(for: projectURL),
+                "ipa": project.fileName,
+                "action": "export",
+                "output": outputName,
+                "config": [
+                    "fileAccess": project.fileAccess,
+                    "removeJump": project.removeJump,
+                    "directInject": project.directInject,
+                    "removeWatch": project.removeWatch,
+                    "removeEmbedded": project.removeEmbedded,
+                    "gameMode": project.gameMode,
+                    "minOS": project.minOS,
+                ],
             ]
-            if !appName.isEmpty, appName != projectInfo?.appName {
-                options["appName"] = appName
+            if !project.editName.isEmpty, project.editName != project.appName {
+                options["appName"] = project.editName
             }
-            if !bundleID.isEmpty, bundleID != projectInfo?.bundleID {
-                options["bundleID"] = bundleID
+            if !project.editBundleID.isEmpty, project.editBundleID != project.bundleID {
+                options["bundleID"] = project.editBundleID
             }
-            if let cert = selectedCert {
+            if !project.plugins.isEmpty {
+                var pluginNames: [String] = []
+                for name in project.plugins {
+                    let source = LCCertSignStore.projectPluginsDir(project.id)
+                        .appendingPathComponent(name)
+                    guard fm.fileExists(atPath: source.path) else { continue }
+                    let copy = guestInbox.appendingPathComponent(name)
+                    try? fm.removeItem(at: copy)
+                    try fm.copyItem(at: source, to: copy)
+                    copied.append(copy)
+                    pluginNames.append(name)
+                }
+                options["plugins"] = pluginNames
+            }
+            if let cert {
                 let p12URL = guestInbox.appendingPathComponent("cert.p12")
                 let provisionURL = guestInbox.appendingPathComponent("cert.mobileprovision")
                 try cert.p12Data.write(to: p12URL, options: .atomic)
@@ -427,59 +620,144 @@ final class LCCertSignModel: ObservableObject {
             }
             guard let resultData = resultJSON.data(using: .utf8),
                   let result = (try? JSONSerialization.jsonObject(with: resultData)) as? [String: Any] else {
-                resultMessage = "签名失败：客人返回结果无法解析"
-                return
+                resultMessage = "打包失败：客人返回结果无法解析"
+                return false
             }
             guard result["ok"] as? Bool == true else {
                 resultMessage = "失败：\(result["error"] as? String ?? "未知错误")"
-                return
+                return false
             }
-
-            switch action {
-            case .installDesktop:
-                resultMessage = "已安装到桌面：\(result["bundleID"] as? String ?? "")"
-            case .export, .installContainer:
-                guard let output = result["output"] as? String else {
-                    resultMessage = "失败：客人没有返回签名后的 IPA"
-                    return
-                }
-                let signedURL = guestOutbox.appendingPathComponent((output as NSString).lastPathComponent)
-                guard fm.fileExists(atPath: signedURL.path) else {
-                    resultMessage = "失败：签名后的 IPA 不存在"
-                    return
-                }
-                if action == .export {
-                    stage = "导出保存…"
-                    let exportURL = fm.temporaryDirectory.appendingPathComponent(signedURL.lastPathComponent)
-                    try? fm.removeItem(at: exportURL)
-                    try fm.moveItem(at: signedURL, to: exportURL)
-                    LCExportPresenter.export(urls: [exportURL]) {
-                        try? FileManager.default.removeItem(at: exportURL)
-                    }
-                    resultMessage = "签名完成，已导出保存"
-                } else {
-                    stage = "安装到容器…"
-                    let inbox = LCPath.docPath.appendingPathComponent("Inbox", isDirectory: true)
-                    try fm.createDirectory(at: inbox, withIntermediateDirectories: true)
-                    let installURL = inbox.appendingPathComponent(signedURL.lastPathComponent)
-                    try? fm.removeItem(at: installURL)
-                    try fm.moveItem(at: signedURL, to: installURL)
-                    DataManager.shared.model.selectedTab = .apps
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                        NotificationCenter.default.post(name: NSNotification.InstallAppNotification,
-                                                        object: ["url": installURL])
-                    }
-                    resultMessage = "签名完成，正在安装到容器"
-                }
+            guard let output = result["output"] as? String else {
+                resultMessage = "失败：客人没有返回打包后的 IPA"
+                return false
             }
+            let signedURL = guestOutbox.appendingPathComponent((output as NSString).lastPathComponent)
+            guard fm.fileExists(atPath: signedURL.path) else {
+                resultMessage = "失败：打包后的 IPA 不存在"
+                return false
+            }
+            // Keep in 应用 (persistent).
+            try fm.createDirectory(at: LCCertSignStore.outputsDir, withIntermediateDirectories: true)
+            let outputID = UUID().uuidString
+            var keptName = signedURL.lastPathComponent
+            var keptURL = LCCertSignStore.outputsDir.appendingPathComponent(keptName)
+            if fm.fileExists(atPath: keptURL.path) {
+                let stamp = Int(Date().timeIntervalSince1970)
+                keptName = "\(base)-signed-\(stamp).\(ext)"
+                keptURL = LCCertSignStore.outputsDir.appendingPathComponent(keptName)
+            }
+            try fm.moveItem(at: signedURL, to: keptURL)
+            let info = LCCertSignIPAPeek.peek(keptURL)
+            let record = LCCertSignOutput(
+                id: outputID,
+                fileName: keptName,
+                appName: info?.appName ?? project.editName,
+                bundleID: result["bundleID"] as? String ?? info?.bundleID ?? project.editBundleID,
+                version: info?.version ?? project.version,
+                createdAt: Date().timeIntervalSince1970,
+                certName: cert?.name ?? "",
+                sourceProjectID: project.id
+            )
+            LCCertSignStore.saveOutput(record)
+            outputs = LCCertSignStore.loadOutputs()
+            section = .apps
+            resultMessage = cert == nil
+                ? "修改完成，已放进「应用」。仅修改配置（不签名）装到桌面会被系统拒绝，装到容器没问题。"
+                : "签名完成，已放进「应用」。"
+            return true
         } catch {
             resultMessage = "失败：\(error.localizedDescription)"
+            return false
         }
     }
 
-    private func outputName(for url: URL) -> String {
-        let base = url.deletingPathExtension().lastPathComponent
-        return "\(base)-signed.ipa"
+    // MARK: Output actions
+
+    func installOutputToDesktop(_ output: LCCertSignOutput) async {
+        guard !isBusy else { return }
+        let url = LCCertSignStore.outputURL(output)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            resultMessage = "文件不存在，可能已被删除"
+            return
+        }
+        stage = "准备文件…"
+        defer { stage = nil }
+        let fm = FileManager.default
+        let guestInbox = LCPath.docPath
+            .appendingPathComponent("SideStore", isDirectory: true)
+            .appendingPathComponent("Documents", isDirectory: true)
+            .appendingPathComponent("LCCertSignInbox", isDirectory: true)
+        let copy = guestInbox.appendingPathComponent(output.fileName)
+        do {
+            try fm.createDirectory(at: guestInbox, withIntermediateDirectories: true)
+            try? fm.removeItem(at: copy)
+            try fm.copyItem(at: url, to: copy)
+            defer { try? fm.removeItem(at: copy) }
+            let options: [String: Any] = [
+                "ipa": output.fileName,
+                "action": "installDesktop",
+                "alreadySigned": true,
+            ]
+            let optionsData = try JSONSerialization.data(withJSONObject: options)
+            let optionsJSON = String(decoding: optionsData, as: UTF8.self)
+            let resultJSON = try await LCSideStoreAppsClient.certSign(optionsJSON: optionsJSON) { stage in
+                Task { @MainActor in self.stage = stage }
+            }
+            guard let resultData = resultJSON.data(using: .utf8),
+                  let result = (try? JSONSerialization.jsonObject(with: resultData)) as? [String: Any],
+                  result["ok"] as? Bool == true else {
+                let error = ((try? JSONSerialization.jsonObject(with: resultJSON.data(using: .utf8) ?? Data())) as? [String: Any])?["error"] as? String
+                resultMessage = "安装到桌面失败：\(error ?? "未知错误")（需要回环 VPN 在线）"
+                return
+            }
+            resultMessage = "已安装到桌面：\(result["bundleID"] as? String ?? output.bundleID)"
+        } catch {
+            resultMessage = "安装到桌面失败：\(error.localizedDescription)"
+        }
+    }
+
+    func installOutputToContainer(_ output: LCCertSignOutput) {
+        let url = LCCertSignStore.outputURL(output)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else {
+            resultMessage = "文件不存在，可能已被删除"
+            return
+        }
+        let inbox = LCPath.docPath.appendingPathComponent("Inbox", isDirectory: true)
+        try? fm.createDirectory(at: inbox, withIntermediateDirectories: true)
+        let installURL = inbox.appendingPathComponent(output.fileName)
+        try? fm.removeItem(at: installURL)
+        do {
+            try fm.copyItem(at: url, to: installURL)
+        } catch {
+            resultMessage = "安装到容器失败：\(error.localizedDescription)"
+            return
+        }
+        DataManager.shared.model.selectedTab = .apps
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            NotificationCenter.default.post(name: NSNotification.InstallAppNotification,
+                                            object: ["url": installURL])
+        }
+        resultMessage = "正在安装到容器"
+    }
+
+    func shareOutput(_ output: LCCertSignOutput) {
+        let url = LCCertSignStore.outputURL(output)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            resultMessage = "文件不存在，可能已被删除"
+            return
+        }
+        // Custom v33: save picker must appear; report after it
+        // finishes, with the kept location either way.
+        LCExportPresenter.export(urls: [url]) { picked in
+            Task { @MainActor in
+                if picked != nil {
+                    self.resultMessage = "已保存到你选的位置。\n「应用」里这份还在：文件 App → LiveContainer → CertSign → Outputs → \(output.fileName)"
+                } else {
+                    self.resultMessage = "这份在：文件 App → LiveContainer → CertSign → Outputs → \(output.fileName)"
+                }
+            }
+        }
     }
 }
 
@@ -488,18 +766,37 @@ final class LCCertSignModel: ObservableObject {
 struct LCCertSignView: View {
     @StateObject private var model = LCCertSignModel()
     @State private var choosingIPA = false
-    @State private var showCertManager = false
-    @State private var showInstallDestination = false
 
     var body: some View {
         NavigationView {
-            List {
-                projectSection
-                certificateSection
-                actionSection
+            ZStack(alignment: .trailing) {
+                Group {
+                    switch model.section {
+                    case .projects:
+                        projectsList
+                    case .apps:
+                        appsList
+                    case .settings:
+                        LCCertSignSettingsView(model: model)
+                    }
+                }
+                floatingPill
+                    .padding(.trailing, 10)
             }
             .navigationTitle("证书签名")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if model.section == .projects {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            choosingIPA = true
+                        } label: {
+                            Image(systemName: "plus")
+                        }
+                        .accessibilityLabel("导入 IPA")
+                    }
+                }
+            }
             .overlay {
                 if let stage = model.stage {
                     VStack(spacing: 12) {
@@ -512,38 +809,13 @@ struct LCCertSignView: View {
                     .shadow(radius: 8)
                 }
             }
-            .betterFileImporter(isPresented: $choosingIPA, types: [.ipa, .tipa], multiple: false, callback: { urls in
-                guard let url = urls.first else { return }
-                let projectDir = LCPath.docPath.appendingPathComponent("CertSignProject", isDirectory: true)
-                try? FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
-                let destination = projectDir.appendingPathComponent(url.lastPathComponent)
-                try? FileManager.default.removeItem(at: destination)
-                if (try? FileManager.default.copyItem(at: url, to: destination)) != nil {
-                    model.setProject(destination)
-                } else {
-                    model.setProject(url)
+            .betterFileImporter(isPresented: $choosingIPA, types: [.ipa, .tipa], multiple: true, callback: { urls in
+                for url in urls {
+                    model.importProject(from: url)
                 }
             }, onDismiss: {
                 choosingIPA = false
             })
-            .sheet(isPresented: $showCertManager, onDismiss: {
-                model.reloadCertificates()
-            }) {
-                LCCertSignManagerView()
-            }
-            .confirmationDialog("安装到哪里？", isPresented: $showInstallDestination, titleVisibility: .visible) {
-                Button("安装到桌面") {
-                    Task { await model.run(action: .installDesktop) }
-                }
-                Button("安装到容器") {
-                    Task { await model.run(action: .installContainer) }
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text(model.selectedCert == nil
-                     ? "仅修改配置（不签名）装到桌面会被系统拒绝，装到容器没问题。"
-                     : "桌面是系统主屏幕（需要回环 VPN 在线），容器是装进 LiveContainer 当客人。")
-            }
             .alert("证书签名", isPresented: Binding(
                 get: { model.resultMessage != nil },
                 set: { if !$0 { model.resultMessage = nil } }
@@ -553,148 +825,122 @@ struct LCCertSignView: View {
                 Text(model.resultMessage ?? "")
             }
             .onAppear {
-                model.reloadCertificates()
-                model.adoptStoreInboxIfNeeded()
+                model.reloadAll()
             }
             .onReceive(NotificationCenter.default.publisher(for: .LCCertSignImportIPA)) { _ in
-                model.adoptStoreInboxIfNeeded()
+                model.reloadAll()
+                model.section = .projects
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())
     }
 
-    private var projectSection: some View {
-        Section("项目") {
-            if let projectURL = model.projectURL {
-                HStack(spacing: 12) {
-                    Image(systemName: "shippingbox")
-                        .foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(projectURL.lastPathComponent)
-                            .font(.system(size: 14))
-                            .lineLimit(2)
-                        if let info = model.projectInfo, !info.version.isEmpty {
-                            Text("v\(info.version)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Spacer()
-                    Button("移除", role: .destructive) {
-                        model.clearProject()
-                    }
-                    .font(.caption)
-                }
-                HStack {
-                    Text("应用名称")
-                    Spacer()
-                    TextField("保持原样", text: $model.appName)
-                        .multilineTextAlignment(.trailing)
-                        .autocorrectionDisabled()
-                }
-                HStack {
-                    Text("Bundle ID")
-                    Spacer()
-                    TextField("保持原样", text: $model.bundleID)
-                        .multilineTextAlignment(.trailing)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                }
-                if let cert = model.selectedCert, !cert.isWildcard {
-                    Button("使用证书的 Bundle ID") {
-                        model.bundleID = cert.provisionBundleID
-                    }
-                }
-                Button("重新选择 IPA") { choosingIPA = true }
-            } else {
+    /// Floating adaptive pill （项目/应用/设置）, container-style.
+    private var floatingPill: some View {
+        VStack(spacing: 4) {
+            ForEach(LCCertSignModel.Section.allCases, id: \.self) { section in
                 Button {
-                    choosingIPA = true
+                    model.section = section
                 } label: {
-                    Label("选择 IPA 文件", systemImage: "doc.badge.plus")
+                    VStack(spacing: 2) {
+                        Image(systemName: section.icon)
+                            .font(.system(size: 17))
+                        Text(section.rawValue)
+                            .font(.system(size: 10))
+                    }
+                    .frame(width: 48, height: 48)
+                    .foregroundStyle(model.section == section ? Color.white : Color.primary)
+                    .background(
+                        Circle().fill(model.section == section
+                                      ? Color.accentColor
+                                      : Color.clear)
+                    )
                 }
-                Text("也可以在商店下载完成后选「移动到p12签名」。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .buttonStyle(.plain)
             }
         }
+        .padding(6)
+        .background(
+            Capsule().fill(Color(uiColor: .secondarySystemBackground).opacity(0.92))
+                .shadow(color: .black.opacity(0.25), radius: 8, y: 2)
+        )
     }
 
-    private var certificateSection: some View {
-        Section("签名证书") {
-            Menu {
-                Button {
-                    model.selectedCertID = nil
-                } label: {
-                    if model.selectedCertID == nil {
-                        Label("仅修改配置（不签名）", systemImage: "checkmark")
-                    } else {
-                        Text("仅修改配置（不签名）")
+    private var projectsList: some View {
+        List {
+            Section {
+                if model.projects.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("还没有项目")
+                            .foregroundStyle(.secondary)
+                        Text("点右上角 + 导入 IPA，或者在商店下载完成后选「移动到p12签名」。导入的项目会保留着，重开软件还在。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
-                ForEach(model.certificates) { cert in
-                    Button {
-                        model.selectedCertID = cert.id
+                ForEach(model.projects) { project in
+                    NavigationLink {
+                        LCCertSignProjectDetailView(model: model, projectID: project.id)
                     } label: {
-                        if model.selectedCertID == cert.id {
-                            Label(cert.name, systemImage: "checkmark")
-                        } else {
-                            Text(cert.name)
+                        HStack(spacing: 12) {
+                            appIconPlaceholder(name: project.appName)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(project.appName.isEmpty ? project.fileName : project.appName)
+                                    .lineLimit(1)
+                                Text(projectSubtitle(project))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
                         }
                     }
                 }
-            } label: {
-                HStack {
-                    Text(model.selectedCert?.name ?? "仅修改配置（不签名）")
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                .onDelete { offsets in
+                    for index in offsets {
+                        model.deleteProject(model.projects[index])
+                    }
                 }
+            } header: {
+                Text("项目（\(model.projects.count)）")
             }
-            if let cert = model.selectedCert {
-                detailRow("团队", cert.teamName.isEmpty ? cert.teamIdentifier : "\(cert.teamName)（\(cert.teamIdentifier)）")
-                detailRow("描述文件", cert.provisionName)
-                detailRow("Bundle ID", cert.isWildcard ? "通配符 \(cert.provisionBundleID)" : cert.provisionBundleID)
-                if let expiry = cert.provisionExpiry {
-                    detailRow("描述文件到期", Self.dateText(expiry))
-                }
-                if let expiry = cert.certExpiry {
-                    detailRow("证书到期", Self.dateText(expiry))
-                }
-            }
-            Button("管理证书") { showCertManager = true }
         }
+        .listStyle(.insetGrouped)
     }
 
-    private var actionSection: some View {
-        Section {
-            Button {
-                showInstallDestination = true
-            } label: {
-                Label(model.selectedCert == nil ? "修改并安装" : "签名并安装", systemImage: "arrow.down.app")
-            }
-            .disabled(model.projectURL == nil || model.isBusy)
-            Button {
-                Task { await model.run(action: .export) }
-            } label: {
-                Label(model.selectedCert == nil ? "修改并导出保存" : "签名并导出保存", systemImage: "square.and.arrow.up")
-            }
-            .disabled(model.projectURL == nil || model.isBusy)
-        } footer: {
-            Text("证书和密码只存在这台手机的钥匙串里。买的共享证书可能被苹果吊销，签名成功也可能装不上。")
-        }
+    private func projectSubtitle(_ project: LCCertSignProject) -> String {
+        var parts: [String] = []
+        if !project.version.isEmpty { parts.append("v\(project.version)") }
+        let size = LCCertSignStore.fileSizeText(LCCertSignStore.projectIPA(project))
+        if !size.isEmpty { parts.append(size) }
+        if !project.bundleID.isEmpty { parts.append(project.bundleID) }
+        return parts.joined(separator: " · ")
     }
 
-    private func detailRow(_ title: String, _ value: String) -> some View {
-        HStack {
-            Text(title)
-                .foregroundStyle(.secondary)
-            Spacer()
-            Text(value)
-                .multilineTextAlignment(.trailing)
+    private var appsList: some View {
+        List {
+            Section {
+                if model.outputs.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("还没有签好的应用")
+                            .foregroundStyle(.secondary)
+                        Text("在「项目」里点进一个 IPA，选好证书点「修改并打包」，签好的会放这里保留着。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                ForEach(model.outputs) { output in
+                    LCCertSignOutputRow(model: model, output: output)
+                }
+                .onDelete { offsets in
+                    for index in offsets {
+                        model.deleteOutput(model.outputs[index])
+                    }
+                }
+            } header: {
+                Text("应用（\(model.outputs.count)）")
+            }
         }
-        .font(.subheadline)
+        .listStyle(.insetGrouped)
     }
 
     static func dateText(_ date: Date) -> String {
@@ -705,11 +951,422 @@ struct LCCertSignView: View {
     }
 }
 
-// MARK: - Certificate manager
+private func appIconPlaceholder(name: String) -> some View {
+    ZStack {
+        RoundedRectangle(cornerRadius: 10)
+            .fill(Color.accentColor.opacity(0.25))
+            .frame(width: 44, height: 44)
+        Text(String(name.prefix(1)).uppercased())
+            .font(.headline)
+            .foregroundStyle(Color.accentColor)
+    }
+}
 
-struct LCCertSignManagerView: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var certificates: [LCCertSignCertificate] = []
+// MARK: - Output row （应用）
+
+struct LCCertSignOutputRow: View {
+    @ObservedObject var model: LCCertSignModel
+    let output: LCCertSignOutput
+    @State private var showInstallDestination = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            appIconPlaceholder(name: output.appName)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(output.appName.isEmpty ? output.fileName : output.appName)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer()
+            Menu {
+                Button {
+                    showInstallDestination = true
+                } label: {
+                    Label("安装", systemImage: "arrow.down.app")
+                }
+                Button {
+                    model.shareOutput(output)
+                } label: {
+                    Label("分享 / 导出保存", systemImage: "square.and.arrow.up")
+                }
+                Button {
+                    if model.importProject(from: LCCertSignStore.outputURL(output)) != nil {
+                        model.section = .projects
+                        model.resultMessage = "已作为新项目放进「项目」，点进去重新签名。"
+                    }
+                } label: {
+                    Label("重新签名", systemImage: "arrow.triangle.2.circlepath")
+                }
+                Button(role: .destructive) {
+                    model.deleteOutput(output)
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.title3)
+            }
+        }
+        .confirmationDialog("安装到哪里？", isPresented: $showInstallDestination, titleVisibility: .visible) {
+            Button("安装到桌面") {
+                Task { await model.installOutputToDesktop(output) }
+            }
+            Button("安装到容器") {
+                model.installOutputToContainer(output)
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(output.certName.isEmpty
+                 ? "这份是仅修改配置（不签名），装到桌面会被系统拒绝，装到容器没问题。"
+                 : "桌面是系统主屏幕（需要回环 VPN 在线），容器是装进 LiveContainer 当客人。")
+        }
+    }
+
+    private var subtitle: String {
+        var parts: [String] = []
+        if !output.version.isEmpty { parts.append("v\(output.version)") }
+        let size = LCCertSignStore.fileSizeText(LCCertSignStore.outputURL(output))
+        if !size.isEmpty { parts.append(size) }
+        parts.append(output.certName.isEmpty ? "仅修改配置" : "证书：\(output.certName)")
+        if !output.bundleID.isEmpty { parts.append(output.bundleID) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+// MARK: - Project detail
+
+struct LCCertSignProjectDetailView: View {
+    @ObservedObject var model: LCCertSignModel
+    let projectID: String
+    @State private var project: LCCertSignProject? = nil
+    @State private var choosingPlugin = false
+    @State private var showMoreMenu = false
+
+    var body: some View {
+        List {
+            if let project {
+                headerSection(project)
+                pluginSection(project)
+                configSection(project)
+                certificateSection(project)
+                packageSection(project)
+            } else {
+                Text("项目不存在")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("项目详情")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    if let cert = selectedCert, !cert.isWildcard {
+                        Button("使用证书的 Bundle ID") {
+                            update { $0.editBundleID = cert.provisionBundleID }
+                        }
+                    }
+                } label: {
+                    Text("选择")
+                }
+            }
+        }
+        .betterFileImporter(isPresented: $choosingPlugin, types: [.dylib], multiple: true, callback: { urls in
+            addPlugins(urls)
+        }, onDismiss: {
+            choosingPlugin = false
+        })
+        .onAppear {
+            project = model.projects.first { $0.id == projectID }
+                ?? LCCertSignStore.loadProjects().first { $0.id == projectID }
+        }
+    }
+
+    private var selectedCert: LCCertSignCertificate? {
+        guard let project else { return nil }
+        return model.certificates.first { $0.id == project.certID }
+    }
+
+    private func update(_ mutate: (inout LCCertSignProject) -> Void) {
+        guard var current = project else { return }
+        mutate(&current)
+        project = current
+        model.updateProject(current)
+    }
+
+    private func headerSection(_ project: LCCertSignProject) -> some View {
+        Section {
+            HStack(spacing: 12) {
+                appIconPlaceholder(name: project.appName)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(project.appName.isEmpty ? project.fileName : project.appName)
+                        .font(.headline)
+                        .lineLimit(1)
+                    Text("\(project.version.isEmpty ? "" : "v\(project.version) · ")\(LCCertSignStore.fileSizeText(LCCertSignStore.projectIPA(project)))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(project.fileName)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            HStack {
+                Text("应用名称")
+                Spacer()
+                TextField("保持原样", text: Binding(
+                    get: { self.project?.editName ?? "" },
+                    set: { value in update { $0.editName = value } }
+                ))
+                .multilineTextAlignment(.trailing)
+                .autocorrectionDisabled()
+            }
+            HStack {
+                Text("Bundle ID")
+                Spacer()
+                TextField("保持原样", text: Binding(
+                    get: { self.project?.editBundleID ?? "" },
+                    set: { value in update { $0.editBundleID = value } }
+                ))
+                .multilineTextAlignment(.trailing)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+            }
+            if let cert = selectedCert, !cert.isWildcard {
+                Button("使用证书的 Bundle ID") {
+                    update { $0.editBundleID = cert.provisionBundleID }
+                }
+            }
+            HStack {
+                Text("输出格式")
+                Spacer()
+                Picker("", selection: Binding(
+                    get: { self.project?.outputTIPA ?? false },
+                    set: { value in update { $0.outputTIPA = value } }
+                )) {
+                    Text("IPA").tag(false)
+                    Text("TIPA").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 140)
+            }
+        }
+    }
+
+    private func pluginSection(_ project: LCCertSignProject) -> some View {
+        Section {
+            if project.plugins.isEmpty {
+                Text("还没有插件。点添加选 .dylib，打包时直接注入主程序。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(Array(project.plugins.enumerated()), id: \.offset) { index, name in
+                HStack {
+                    Image(systemName: "puzzlepiece.extension")
+                        .foregroundStyle(.secondary)
+                    Text(name)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        movePlugin(from: index, to: index - 1)
+                    } label: {
+                        Image(systemName: "chevron.up")
+                    }
+                    .disabled(index == 0)
+                    .buttonStyle(.borderless)
+                    Button {
+                        movePlugin(from: index, to: index + 1)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                    }
+                    .disabled(index == project.plugins.count - 1)
+                    .buttonStyle(.borderless)
+                    Button(role: .destructive) {
+                        removePlugin(at: index)
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            Button {
+                choosingPlugin = true
+            } label: {
+                Label("添加插件", systemImage: "plus")
+            }
+        } header: {
+            Text("已注入插件")
+        }
+    }
+
+    private func addPlugins(_ urls: [URL]) {
+        guard let project else { return }
+        let fm = FileManager.default
+        let dir = LCCertSignStore.projectPluginsDir(project.id)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        var names: [String] = []
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            let destination = dir.appendingPathComponent(url.lastPathComponent)
+            try? fm.removeItem(at: destination)
+            if (try? fm.copyItem(at: url, to: destination)) != nil {
+                names.append(url.lastPathComponent)
+            }
+            if scoped { url.stopAccessingSecurityScopedResource() }
+        }
+        guard !names.isEmpty else { return }
+        update { current in
+            if current.newPluginFirst {
+                current.plugins = names + current.plugins.filter { !names.contains($0) }
+            } else {
+                current.plugins += names.filter { !current.plugins.contains($0) }
+            }
+        }
+    }
+
+    private func removePlugin(at index: Int) {
+        guard let project, project.plugins.indices.contains(index) else { return }
+        let name = project.plugins[index]
+        try? FileManager.default.removeItem(
+            at: LCCertSignStore.projectPluginsDir(project.id).appendingPathComponent(name))
+        update { $0.plugins.remove(at: index) }
+    }
+
+    private func movePlugin(from: Int, to: Int) {
+        guard let project,
+              project.plugins.indices.contains(from),
+              project.plugins.indices.contains(to) else { return }
+        update { $0.plugins.swapAt(from, to) }
+    }
+
+    private func configSection(_ project: LCCertSignProject) -> some View {
+        Section("项目配置") {
+            configToggle("开启文件访问", "在文件 App 直接访问应用文档",
+                         get: { self.project?.fileAccess ?? false },
+                         set: { value in update { $0.fileAccess = value } })
+            configToggle("移除应用跳转", "移除跳转配置，避免抢占应用跳转",
+                         get: { self.project?.removeJump ?? false },
+                         set: { value in update { $0.removeJump = value } })
+            configToggle("直接注入插件", "写入主程序，不经过 LoadControl",
+                         get: { self.project?.directInject ?? true },
+                         set: { value in update { $0.directInject = value } })
+            configToggle("移除 Watch", "删除 Watch App 与 WatchPlaceholder",
+                         get: { self.project?.removeWatch ?? false },
+                         set: { value in update { $0.removeWatch = value } })
+            configToggle("移除 Embedded", "不写入 embedded.mobileprovision",
+                         get: { self.project?.removeEmbedded ?? false },
+                         set: { value in update { $0.removeEmbedded = value } })
+            configToggle("新插件放在最前", "仅影响新导入的插件",
+                         get: { self.project?.newPluginFirst ?? false },
+                         set: { value in update { $0.newPluginFirst = value } })
+            configToggle("游戏模式", "声明支持游戏模式",
+                         get: { self.project?.gameMode ?? false },
+                         set: { value in update { $0.gameMode = value } })
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("最低系统版本")
+                    Text("修改应用声明的最低版本，空=保持原样")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                TextField("保持原样", text: Binding(
+                    get: { self.project?.minOS ?? "" },
+                    set: { value in update { $0.minOS = value } }
+                ))
+                .multilineTextAlignment(.trailing)
+                .frame(width: 90)
+                .keyboardType(.decimalPad)
+            }
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("修复白色/深色图标 · 修复文件导入 · Entitlements")
+                        .foregroundStyle(.secondary)
+                    Text("下一版再加，这版先不做")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func configToggle(_ title: String, _ subtitle: String,
+                              get: @escaping () -> Bool,
+                              set: @escaping (Bool) -> Void) -> some View {
+        Toggle(isOn: Binding(get: get, set: set)) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func certificateSection(_ project: LCCertSignProject) -> some View {
+        Section("签名证书") {
+            Menu {
+                Button {
+                    update { $0.certID = nil }
+                } label: {
+                    if project.certID == nil {
+                        Label("仅修改配置（不签名）", systemImage: "checkmark")
+                    } else {
+                        Text("仅修改配置（不签名）")
+                    }
+                }
+                ForEach(model.certificates) { cert in
+                    Button {
+                        update { $0.certID = cert.id }
+                    } label: {
+                        if project.certID == cert.id {
+                            Label(cert.name, systemImage: "checkmark")
+                        } else {
+                            Text(cert.name)
+                        }
+                    }
+                }
+            } label: {
+                HStack {
+                    Text(selectedCert?.name ?? "仅修改配置（不签名）")
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if model.certificates.isEmpty {
+                Text("还没有证书，去右边悬浮按键「设置」里导入。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func packageSection(_ project: LCCertSignProject) -> some View {
+        Section {
+            Button {
+                Task { await model.package(project: project) }
+            } label: {
+                Label("修改并打包", systemImage: "hammer")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(model.isBusy)
+        } footer: {
+            Text("打包好的放进「应用」，在那里安装到桌面/容器、分享导出。证书和密码只存在这台手机的钥匙串里。")
+        }
+    }
+}
+
+// MARK: - Settings （证书导入/管理/详情）
+
+struct LCCertSignSettingsView: View {
+    @ObservedObject var model: LCCertSignModel
     @State private var choosingP12 = false
     @State private var choosingProvision = false
     @State private var p12Data: Data? = nil
@@ -721,46 +1378,48 @@ struct LCCertSignManagerView: View {
     @State private var errorMessage: String? = nil
 
     var body: some View {
-        NavigationView {
-            List {
-                Section("导入证书") {
-                    Button {
-                        choosingP12 = true
-                    } label: {
-                        HStack {
-                            Text("p12 证书文件")
-                            Spacer()
-                            Text(p12Name.isEmpty ? "选择" : p12Name)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                    Button {
-                        choosingProvision = true
-                    } label: {
-                        HStack {
-                            Text("描述文件")
-                            Spacer()
-                            Text(provisionName.isEmpty ? "选择" : provisionName)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                    SecureField("证书密码", text: $password)
-                    TextField("证书名称（可空）", text: $certName)
-                        .autocorrectionDisabled()
-                    Button("导入") { importCertificate() }
-                        .disabled(p12Data == nil || provisionData == nil)
-                }
-                Section("已导入") {
-                    if certificates.isEmpty {
-                        Text("还没有证书")
+        List {
+            Section("导入证书") {
+                Button {
+                    choosingP12 = true
+                } label: {
+                    HStack {
+                        Text("p12 证书文件")
+                        Spacer()
+                        Text(p12Name.isEmpty ? "选择" : p12Name)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
-                    ForEach(certificates) { cert in
+                }
+                Button {
+                    choosingProvision = true
+                } label: {
+                    HStack {
+                        Text("描述文件")
+                        Spacer()
+                        Text(provisionName.isEmpty ? "选择" : provisionName)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                SecureField("证书密码", text: $password)
+                TextField("证书名称（可空）", text: $certName)
+                    .autocorrectionDisabled()
+                Button("导入") { importCertificate() }
+                    .disabled(p12Data == nil || provisionData == nil)
+            }
+            Section("已导入证书") {
+                if model.certificates.isEmpty {
+                    Text("还没有证书")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(model.certificates) { cert in
+                    NavigationLink {
+                        LCCertSignCertDetailView(model: model, certID: cert.id)
+                    } label: {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(cert.name)
-                            Text("\(cert.teamName) · \(cert.isWildcard ? "通配符" : cert.provisionBundleID)")
+                            Text("\(cert.teamName) · \(cert.isWildcard ? "通配符 \(cert.provisionBundleID)" : cert.provisionBundleID)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             if let expiry = cert.provisionExpiry {
@@ -770,48 +1429,50 @@ struct LCCertSignManagerView: View {
                             }
                         }
                     }
-                    .onDelete { offsets in
-                        for index in offsets {
-                            LCCertSignKeychain.delete(id: certificates[index].id)
-                        }
-                        certificates = LCCertSignKeychain.loadAll()
+                }
+                .onDelete { offsets in
+                    for index in offsets {
+                        LCCertSignKeychain.delete(id: model.certificates[index].id)
                     }
+                    model.reloadCertificates()
                 }
             }
-            .navigationTitle("管理证书")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
-                }
-            }
-            .betterFileImporter(isPresented: $choosingP12,
-                                types: [UTType(filenameExtension: "p12") ?? .data],
-                                multiple: false, callback: { urls in
-                guard let url = urls.first else { return }
-                p12Data = try? Data(contentsOf: url)
-                p12Name = url.lastPathComponent
-            }, onDismiss: { choosingP12 = false })
-            .betterFileImporter(isPresented: $choosingProvision,
-                                types: [UTType(filenameExtension: "mobileprovision") ?? .data],
-                                multiple: false, callback: { urls in
-                guard let url = urls.first else { return }
-                provisionData = try? Data(contentsOf: url)
-                provisionName = url.lastPathComponent
-            }, onDismiss: { choosingProvision = false })
-            .alert("导入证书", isPresented: Binding(
-                get: { errorMessage != nil },
-                set: { if !$0 { errorMessage = nil } }
-            )) {
-                Button("好") { errorMessage = nil }
-            } message: {
-                Text(errorMessage ?? "")
-            }
-            .onAppear {
-                certificates = LCCertSignKeychain.loadAll()
+            Section {
+                Text("证书和密码只存在这台手机的钥匙串里，不上传、不记录。买的共享证书可能被苹果吊销，签名成功也可能装不上。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
-        .navigationViewStyle(StackNavigationViewStyle())
+        .listStyle(.insetGrouped)
+        .betterFileImporter(isPresented: $choosingP12,
+                            types: [UTType(filenameExtension: "p12") ?? .data],
+                            multiple: false, callback: { urls in
+            guard let url = urls.first else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            p12Data = try? Data(contentsOf: url)
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            p12Name = url.lastPathComponent
+        }, onDismiss: { choosingP12 = false })
+        .betterFileImporter(isPresented: $choosingProvision,
+                            types: [UTType(filenameExtension: "mobileprovision") ?? .data],
+                            multiple: false, callback: { urls in
+            guard let url = urls.first else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            provisionData = try? Data(contentsOf: url)
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            provisionName = url.lastPathComponent
+        }, onDismiss: { choosingProvision = false })
+        .alert("导入证书", isPresented: Binding(
+            get: { errorMessage != nil },
+            set: { if !$0 { errorMessage = nil } }
+        )) {
+            Button("好") { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "")
+        }
+        .onAppear {
+            model.reloadCertificates()
+        }
     }
 
     private func importCertificate() {
@@ -820,7 +1481,6 @@ struct LCCertSignManagerView: View {
             errorMessage = "描述文件解析失败，确认选的是 .mobileprovision 文件"
             return
         }
-        // Validate p12 + password with the host PKCS12 parser.
         var certExpiry: Date? = nil
         do {
             let wrapper = try LCCertWrapper.certificate(withPKCS12Data: p12Data, password: password)
@@ -849,12 +1509,61 @@ struct LCCertSignManagerView: View {
             errorMessage = "存入钥匙串失败"
             return
         }
-        certificates = LCCertSignKeychain.loadAll()
+        model.reloadCertificates()
         self.p12Data = nil
         self.provisionData = nil
         p12Name = ""
         provisionName = ""
         password = ""
         certName = ""
+    }
+}
+
+struct LCCertSignCertDetailView: View {
+    @ObservedObject var model: LCCertSignModel
+    let certID: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        List {
+            if let cert = model.certificates.first(where: { $0.id == certID }) {
+                Section("证书详情") {
+                    detailRow("名称", cert.name)
+                    detailRow("团队", cert.teamName.isEmpty ? cert.teamIdentifier : "\(cert.teamName)（\(cert.teamIdentifier)）")
+                    detailRow("描述文件", cert.provisionName)
+                    detailRow("Bundle ID", cert.isWildcard ? "通配符 \(cert.provisionBundleID)" : cert.provisionBundleID)
+                    if let expiry = cert.provisionExpiry {
+                        detailRow("描述文件到期", LCCertSignView.dateText(expiry))
+                    }
+                    if let expiry = cert.certExpiry {
+                        detailRow("证书到期", LCCertSignView.dateText(expiry))
+                    }
+                }
+                Section {
+                    Button("删除证书", role: .destructive) {
+                        LCCertSignKeychain.delete(id: cert.id)
+                        model.reloadCertificates()
+                        dismiss()
+                    }
+                }
+            } else {
+                Text("证书不存在")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("证书详情")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func detailRow(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .multilineTextAlignment(.trailing)
+        }
+        .font(.subheadline)
     }
 }

@@ -11,7 +11,7 @@ index c426783..3df5f16 100644
      
      private var portalProxy: DeveloperPortalProxyWithAuth {
          DeveloperPortalProxy.shared as! DeveloperPortalProxyWithAuth
-@@ -217,3 +219,360 @@ fileprivate extension DatabaseManager {
+@@ -217,3 +219,371 @@ fileprivate extension DatabaseManager {
          }
      }
  }
@@ -316,8 +316,9 @@ index c426783..3df5f16 100644
 +    // the exact AppManager pipeline the guest UI uses, same
 +    // account/cert pool. No presenter headlessly: decisions that
 +    // need UI fail honestly instead of hanging.
-+    @objc(installIPAWithFileName:progress:completion:)
++    @objc(installIPAWithFileName:extensionChoice:progress:completion:)
 +    public static func installIPA(fileName: String,
++                                  extensionChoice: String,
 +                                  progress: @escaping (Double) -> Void,
 +                                  completion: @escaping (String?) -> Void) {
 +        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
@@ -350,7 +351,17 @@ index c426783..3df5f16 100644
 +                completion("活动证书未加载：请先打开内嵌 SideStore 确认已登录，或在签名页重新登录后再装")
 +                return
 +            }
++            // Custom v33: host asked keep/remove extensions
++            // (headless presenter is nil, so the pipeline would
++            // silently remove excess extensions). Preset the
++            // fixed decision for this install, restore after.
++            let previousChoice = UserDefaults.standard.customizeAppExtensions
++            if let choice = AppExtensionCustomization(rawValue: extensionChoice),
++               choice != .promptUser {
++                UserDefaults.standard.customizeAppExtensions = choice
++            }
 +            let group = AppManager.shared.install(.url(fileURL), presentingViewController: nil) { result in
++                UserDefaults.standard.customizeAppExtensions = previousChoice
 +                switch result {
 +                case .success(let installedApp):
 +                    completion(nil)

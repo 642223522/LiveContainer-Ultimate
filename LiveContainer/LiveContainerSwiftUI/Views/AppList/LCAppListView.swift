@@ -418,6 +418,10 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     // Custom v30: ID-sign install via embedded SideStore core.
     @State var choosingIDIPA = false
     @State var idInstallResult: String? = nil
+    // Custom v33: keep/remove-extensions prompt before ID install.
+    @State var idInstallPendingURL: URL? = nil
+    @State var idInstallExtensionCount: Int = 0
+    @State var showIDExtensionPrompt = false
     @State var errorShow = false
     @State var errorInfo = ""
     
@@ -713,10 +717,48 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             choosingIPA = false
         })
         .betterFileImporter(isPresented: $choosingIDIPA, types: [.ipa, .tipa], multiple: false, callback: { fileUrls in
-            Task { await startIDSignInstall(fileUrls[0]) }
+            // Custom v33: ask keep/remove extensions like
+            // SideStore does (headless install silently removed
+            // excess extensions before).
+            let url = fileUrls[0]
+            let scoped = url.startAccessingSecurityScopedResource()
+            let extensionCount = LCCertSignIPAPeek.peek(url)?.extensionCount ?? 0
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            if extensionCount > 0 {
+                idInstallPendingURL = url
+                idInstallExtensionCount = extensionCount
+                showIDExtensionPrompt = true
+            } else {
+                Task { await startIDSignInstall(url, extensionChoice: "") }
+            }
         }, onDismiss: {
             choosingIDIPA = false
         })
+        .confirmationDialog("保留扩展？", isPresented: $showIDExtensionPrompt, titleVisibility: .visible) {
+            Button("保留扩展（用主描述文件）") {
+                if let url = idInstallPendingURL {
+                    Task { await startIDSignInstall(url, extensionChoice: "use-main-profile") }
+                }
+                idInstallPendingURL = nil
+            }
+            Button("保留扩展（逐个注册）") {
+                if let url = idInstallPendingURL {
+                    Task { await startIDSignInstall(url, extensionChoice: "keep-all") }
+                }
+                idInstallPendingURL = nil
+            }
+            Button("移除扩展", role: .destructive) {
+                if let url = idInstallPendingURL {
+                    Task { await startIDSignInstall(url, extensionChoice: "remove-all") }
+                }
+                idInstallPendingURL = nil
+            }
+            Button("取消", role: .cancel) {
+                idInstallPendingURL = nil
+            }
+        } message: {
+            Text("这个 IPA 带 \(idInstallExtensionCount) 个扩展。保留扩展会占用更多 App ID 名额；用主描述文件不额外占名额。")
+        }
         .alert("ID 签名安装", isPresented: Binding(
             get: { idInstallResult != nil },
             set: { if !$0 { idInstallResult = nil } }
@@ -1007,7 +1049,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     // LCInstallInbox and run embedded SideStore ID-sign install
     // headlessly. Same account/cert pool; quota and pipeline
     // errors surface honestly. Temp copy always cleaned up.
-    func startIDSignInstall(_ fileURL: URL) async {
+    func startIDSignInstall(_ fileURL: URL, extensionChoice: String) async {
         installprogressVisible = true
         installProgressPercentage = 0
         defer {
@@ -1031,13 +1073,25 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             return
         }
         defer { try? FileManager.default.removeItem(at: destination) }
+        // Custom v33: installing over the running LC itself —
+        // iOS only finishes replacing it after LC exits, and the
+        // completion callback never arrives (spinner hang).
+        let scopedPeek = fileURL.startAccessingSecurityScopedResource()
+        let targetBundleID = LCCertSignIPAPeek.peek(fileURL)?.bundleID ?? ""
+        if scopedPeek { fileURL.stopAccessingSecurityScopedResource() }
+        let isSelfOverwrite = !targetBundleID.isEmpty && targetBundleID == Bundle.main.bundleIdentifier
         do {
-            try await LCSideStoreAppsClient.installIPA(fileName: fileName) { value in
+            let submittedToSystem = try await LCSideStoreAppsClient.installIPA(
+                fileName: fileName, extensionChoice: extensionChoice) { value in
                 Task { @MainActor in
                     installProgressPercentage = Float(value)
                 }
             }
-            idInstallResult = "ID 签名安装完成，临时文件已删除"
+            if submittedToSystem || isSelfOverwrite {
+                idInstallResult = "已提交系统安装。装的是覆盖本容器，退出 LiveContainer（划掉或退到桌面等一下）后系统会完成替换，临时文件已删除。"
+            } else {
+                idInstallResult = "ID 签名安装完成，临时文件已删除"
+            }
         } catch {
             idInstallResult = "ID 签名安装失败：\(error.localizedDescription)（临时文件已删除）"
         }
