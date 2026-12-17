@@ -895,29 +895,14 @@ final class LCCertSignModel: ObservableObject {
             resultMessage = "文件不存在：\(output.fileName)，可能已被删除。已刷新「应用」列表。"
             return
         }
-        let inbox = LCPath.docPath.appendingPathComponent("Inbox", isDirectory: true)
-        try? fm.createDirectory(at: inbox, withIntermediateDirectories: true)
-        // Unique inbox name so a stale same-name file or the
-        // installer's inbox cleanup can't eat this copy.
-        let stamp = Int(Date().timeIntervalSince1970)
-        let installURL = inbox.appendingPathComponent(
-            "\((url.lastPathComponent as NSString).deletingPathExtension)-\(stamp).\(url.pathExtension)")
-        do {
-            try fm.copyItem(at: url, to: installURL)
-        } catch {
-            resultMessage = "安装到容器失败：\(error.localizedDescription)"
-            return
-        }
-        guard fm.fileExists(atPath: installURL.path) else {
-            resultMessage = "安装到容器失败：副本写入后不存在"
-            return
-        }
-        // Custom v35: park in shared model and switch tabs; the
-        // container page consumes it once mounted through the
-        // same installFromUrl path as container + file install.
-        // (Notification + result alert raced the tab switch and
-        // the install silently never started.)
-        DataManager.shared.model.pendingContainerInstallURL = installURL
+        // Custom v36: NO copy. v35 copied Outputs -> Inbox
+        // first and that copyItem threw 文件不存在 on device
+        // even though the source existed. Park the original
+        // Outputs URL directly — installFromUrl only deletes
+        // files inside Documents/Inbox, so the kept copy in
+        // 「应用」 is safe. Same install path as container
+        // 通过 IPA 文件安装.
+        DataManager.shared.model.pendingContainerInstallURL = url
         DataManager.shared.model.selectedTab = .apps
         if globalDeleteAfterInstall {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
@@ -948,6 +933,22 @@ final class LCCertSignModel: ObservableObject {
 
 // MARK: - View
 
+/// Custom v36: container-tab style glass capsule background
+/// (same glassEffect approach as LCWebViewGlassBackground).
+private struct LCCertSignGlassCapsule: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            content
+                .background(.regularMaterial, in: Capsule())
+                .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
+                .shadow(color: Color.black.opacity(0.12), radius: 8, y: 2)
+        }
+    }
+}
+
 struct LCCertSignView: View {
     @StateObject private var model = LCCertSignModel()
     @State private var choosingIPA = false
@@ -959,13 +960,19 @@ struct LCCertSignView: View {
                 // container tab （商店/列表/+), 项目/应用/设置/+ in
                 // one row — not a floating overlay, never covers
                 // the section title.
-                HStack {
+                // Custom v36: pill hugs the right edge in every
+                // screen form (foldable inner/outer, split);
+                // no + outside 项目， so 设置/应用 pill is
+                // narrower but stays right-aligned.
+                HStack(spacing: 12) {
                     Text("证书签名")
                         .font(.headline)
-                    Spacer()
+                    Spacer(minLength: 0)
                     toolbarPill
                 }
-                .padding(.horizontal, 16)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.leading, 20)
+                .padding(.trailing, 16)
                 .padding(.vertical, 8)
                 Group {
                     switch model.section {
@@ -1066,9 +1073,9 @@ struct LCCertSignView: View {
             }
         }
         .padding(5)
-        .background(
-            Capsule().fill(Color(uiColor: .secondarySystemBackground))
-        )
+        // Custom v36: glass capsule like the container tab
+        // toolbar （商店/列表/+), not a flat gray fill.
+        .modifier(LCCertSignGlassCapsule())
     }
 
     private var projectsList: some View {
@@ -1961,7 +1968,7 @@ struct LCCertSignCertDetailFullView: View {
                 if let entitlements = provision?.entitlements, !entitlements.isEmpty {
                     Section("权限能力") {
                         ForEach(entitlements.keys.sorted(), id: \.self) { key in
-                            copyRow(key, Self.entitlementValue(entitlements[key]))
+                            entitlementRow(key, Self.entitlementValue(entitlements[key]))
                         }
                     }
                 }
@@ -1997,6 +2004,160 @@ struct LCCertSignCertDetailFullView: View {
                     .background(Capsule().fill(Color(uiColor: .secondarySystemBackground)))
                     .shadow(radius: 6)
                     .padding(.bottom, 28)
+            }
+        }
+    }
+
+
+    // Custom v36: 权限能力显示名跟随系统语言 — Chinese name
+    // when the system language is Chinese, English otherwise;
+    // raw key stays as small secondary text. Unknown keys
+    // fall back to the raw key alone.
+    static func entitlementDisplayName(_ key: String) -> String? {
+        guard let pair = entitlementNames[key] else { return nil }
+        let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") ?? false
+        return chinese ? pair.0 : pair.1
+    }
+
+    private static let entitlementNames: [String: (String, String)] = [
+        "application-identifier": ("应用标识", "Application Identifier"),
+        "com.apple.developer.team-identifier": ("团队标识", "Team Identifier"),
+        "team-identifier": ("团队标识", "Team Identifier"),
+        "get-task-allow": ("允许调试附加", "Get Task Allow"),
+        "aps-environment": ("推送环境", "Push Notifications Environment"),
+        "com.apple.developer.aps-environment": ("推送环境", "Push Notifications Environment"),
+        "keychain-access-groups": ("钥匙串访问组", "Keychain Access Groups"),
+        "com.apple.security.application-groups": ("应用组", "App Groups"),
+        "associated-domains": ("关联域名", "Associated Domains"),
+        "com.apple.developer.associated-domains": ("关联域名", "Associated Domains"),
+        "com.apple.developer.increased-memory-limit": ("提高内存上限", "Increased Memory Limit"),
+        "com.apple.developer.kernel.extended-virtual-addressing": ("扩展虚拟寻址", "Extended Virtual Addressing"),
+        "com.apple.developer.kernel.increased-debugging-memory-limit": ("提高调试内存上限", "Increased Debugging Memory Limit"),
+        "com.apple.developer.networking.networkextension": ("网络扩展", "Network Extensions"),
+        "com.apple.developer.networking.vpn.api": ("VPN 配置", "VPN Configuration"),
+        "com.apple.developer.networking.multipath": ("多路径连接", "Multipath"),
+        "com.apple.developer.networking.wifi-info": ("Wi-Fi 信息", "Access Wi-Fi Information"),
+        "com.apple.developer.networking.HotspotConfiguration": ("热点配置", "Hotspot Configuration"),
+        "com.apple.developer.ubiquity-kvstore-identifier": ("iCloud 键值存储", "iCloud Key-Value Store"),
+        "com.apple.developer.icloud-container-identifiers": ("iCloud 容器", "iCloud Containers"),
+        "com.apple.developer.icloud-services": ("iCloud 服务", "iCloud Services"),
+        "com.apple.developer.default-data-protection": ("数据保护等级", "Data Protection"),
+        "com.apple.developer.healthkit": ("健康 HealthKit", "HealthKit"),
+        "com.apple.developer.healthkit.access": ("健康数据访问", "HealthKit Access"),
+        "com.apple.developer.homekit": ("HomeKit 智能家居", "HomeKit"),
+        "com.apple.developer.siri": ("Siri 语音助手", "Siri"),
+        "com.apple.developer.in-app-payments": ("Apple Pay", "Apple Pay"),
+        "com.apple.developer.pass-type-identifiers": ("钱包通行证", "Wallet Passes"),
+        "com.apple.developer.maps": ("地图 Maps", "Maps"),
+        "com.apple.developer.carplay-audio": ("CarPlay 音频", "CarPlay Audio"),
+        "com.apple.developer.carplay-maps": ("CarPlay 地图", "CarPlay Maps"),
+        "com.apple.developer.carplay-messaging": ("CarPlay 消息", "CarPlay Messaging"),
+        "com.apple.developer.carplay-voip-calling": ("CarPlay 通话", "CarPlay VoIP Calling"),
+        "com.apple.developer.usernotifications.communication": ("通讯通知", "Communication Notifications"),
+        "com.apple.developer.usernotifications.time-sensitive": ("时效性通知", "Time Sensitive Notifications"),
+        "com.apple.developer.usernotifications.critical-alerts": ("紧急通知", "Critical Alerts"),
+        "com.apple.developer.applesignin": ("通过 Apple 登录", "Sign in with Apple"),
+        "com.apple.developer.authentication-services.autofill-credential-provider": ("自动填充凭据", "AutoFill Credential Provider"),
+        "com.apple.developer.family-controls": ("家庭控制", "Family Controls"),
+        "com.apple.developer.devicecheck.appattest-environment": ("App Attest 环境", "App Attest Environment"),
+        "com.apple.developer.game-center": ("Game Center", "Game Center"),
+        "com.apple.developer.group-session": ("同播共享", "Group Activities"),
+        "com.apple.developer.media-device-discovery-extension": ("媒体设备发现", "Media Device Discovery"),
+        "com.apple.developer.accessibility.screen-reader": ("旁白屏幕阅读", "VoiceOver Screen Reader"),
+        "com.apple.developer.accessibility.voice-control": ("语音控制", "Voice Control"),
+        "com.apple.developer.sensitivecontentanalysis.client": ("敏感内容分析", "Sensitive Content Analysis"),
+        "com.apple.developer.classkit-environment": ("ClassKit 环境", "ClassKit Environment"),
+        "com.apple.developer.coremedia.hls.low-latency": ("低延迟直播", "Low-Latency HLS"),
+        "com.apple.developer.proximity-reader.payment.acceptance": ("近场收款", "Tap to Pay"),
+        "com.apple.developer.nfc.readersession.formats": ("NFC 读取", "NFC Tag Reading"),
+        "com.apple.developer.nfc.readersession.iso7816.select-identifiers": ("NFC ISO7816", "NFC ISO7816"),
+        "com.apple.developer.nfc.readersession.felica.systemcodes": ("NFC FeliCa", "NFC FeliCa"),
+        "com.apple.developer.bluetooth.system-extension-install": ("蓝牙系统扩展", "Bluetooth System Extension"),
+        "com.apple.developer.driverkit": ("DriverKit 驱动", "DriverKit"),
+        "com.apple.developer.driverkit.transport.usb": ("DriverKit USB", "DriverKit USB"),
+        "com.apple.developer.system-extension.install": ("系统扩展安装", "System Extension Install"),
+        "com.apple.security.automation.apple-events": ("Apple Events 自动化", "Apple Events"),
+        "com.apple.security.app-sandbox": ("应用沙盒", "App Sandbox"),
+        "com.apple.security.network.client": ("出站网络连接", "Outgoing Network Connections"),
+        "com.apple.security.network.server": ("入站网络连接", "Incoming Network Connections"),
+        "com.apple.security.files.user-selected.read-write": ("用户选定文件读写", "User Selected File Read/Write"),
+        "com.apple.security.files.user-selected.read-only": ("用户选定文件只读", "User Selected File Read Only"),
+        "com.apple.security.personal-information.location": ("位置信息", "Location"),
+        "com.apple.security.personal-information.addressbook": ("通讯录", "Contacts"),
+        "com.apple.security.personal-information.calendars": ("日历", "Calendars"),
+        "com.apple.security.personal-information.photos-library": ("照片图库", "Photos Library"),
+        "com.apple.security.device.camera": ("摄像头", "Camera"),
+        "com.apple.security.device.microphone": ("麦克风", "Microphone"),
+        "com.apple.security.device.audio-input": ("音频输入", "Audio Input"),
+        "com.apple.security.device.bluetooth": ("蓝牙", "Bluetooth"),
+        "com.apple.security.device.usb": ("USB 设备", "USB"),
+        "com.apple.security.device.print": ("打印", "Printing"),
+        "com.apple.security.cs.allow-jit": ("允许 JIT", "Allow JIT"),
+        "com.apple.security.cs.allow-unsigned-executable-memory": ("允许未签名可执行内存", "Allow Unsigned Executable Memory"),
+        "com.apple.security.cs.disable-library-validation": ("禁用库验证", "Disable Library Validation"),
+        "com.apple.security.cs.disable-executable-page-protection": ("禁用可执行页保护", "Disable Executable Page Protection"),
+        "com.apple.security.cs.debugger": ("调试器", "Debugger"),
+        "com.apple.developer.storekit.external-purchase": ("外部购买", "External Purchase"),
+        "com.apple.developer.storekit.external-purchase-link": ("外部购买链接", "External Purchase Link"),
+        "com.apple.developer.on-demand-install-capable": ("按需安装", "On Demand Install Capable"),
+        "com.apple.developer.web-browser": ("默认浏览器", "Default Web Browser"),
+        "com.apple.developer.mail-client": ("默认邮件客户端", "Default Mail Client"),
+        "com.apple.developer.push-to-talk": ("对讲机 Push to Talk", "Push to Talk"),
+        "com.apple.developer.live-activities": ("实时活动", "Live Activities"),
+        "com.apple.developer.dynamic-island": ("灵动岛", "Dynamic Island"),
+        "com.apple.developer.background-tasks": ("后台任务", "Background Tasks"),
+        "com.apple.developer.device-information.user-assigned-device-name": ("用户设定的设备名", "User Assigned Device Name"),
+        "com.apple.developer.managed-app-distribution.install-ui": ("受管应用分发", "Managed App Distribution"),
+        "com.apple.developer.parent-application-identifiers": ("父应用标识", "Parent Application Identifiers"),
+        "com.apple.developer.embedded-app-identifier": ("内嵌应用标识", "Embedded App Identifier"),
+        "com.apple.developer.app-management": ("应用管理", "App Management"),
+        "beta-reports-active": ("TestFlight 测试报告", "Beta Reports Active"),
+        "com.apple.developer.beta-reports-active": ("TestFlight 测试报告", "Beta Reports Active"),
+        "com.apple.developer.arkit": ("ARKit 增强现实", "ARKit"),
+        "com.apple.developer.weatherkit": ("WeatherKit 天气", "WeatherKit"),
+        "com.apple.developer.music.persistent-token": ("MusicKit 持久令牌", "MusicKit Persistent Token"),
+        "com.apple.developer.shazamkit": ("ShazamKit 听歌识曲", "ShazamKit"),
+        "com.apple.developer.spatial-audio.profile-access": ("空间音频配置", "Spatial Audio Profile Access"),
+        "com.apple.developer.visionkit": ("VisionKit", "VisionKit"),
+        "com.apple.developer.matter.allow-setup-payload": ("Matter 配网", "Matter Setup Payload"),
+        "com.apple.developer.managed-device-name": ("受管设备名", "Managed Device Name"),
+        "com.apple.developer.trial": ("试用资格", "Trial"),
+    ]
+
+    private func entitlementRow(_ key: String, _ value: String) -> some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 2) {
+                if let name = Self.entitlementDisplayName(key) {
+                    Text(name)
+                    Text(key)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(key)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            Text(value)
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
+            Button {
+                UIPasteboard.general.string = value
+                model.showToast("已复制")
+            } label: {
+                Image(systemName: "doc.on.doc")
+                    .font(.caption)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("复制\(key)")
+        }
+        .font(.subheadline)
+        .contextMenu {
+            Button {
+                UIPasteboard.general.string = value
+                model.showToast("已复制")
+            } label: {
+                Label("复制", systemImage: "doc.on.doc")
             }
         }
     }

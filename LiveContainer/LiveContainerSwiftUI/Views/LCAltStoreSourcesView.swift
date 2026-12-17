@@ -181,8 +181,12 @@ final class AltStoreSourcesViewModel: ObservableObject {
     // Custom v10: per-source enable toggle + GitHub repo sources.
     @Published private(set) var disabledSourceURLs: Set<String> = []
     @Published private(set) var githubRepos: [String] = []
+    // Custom v36: per-repo 显示开关 — hidden repos stay added
+    // (and reorderable) but leave the store home + chips.
+    @Published private(set) var hiddenGitHubRepos: Set<String> = []
     private let disabledDefaultsKey = "LCAltStoreDisabledSourceURLs"
     private let githubReposDefaultsKey = "LCGitHubRepoSources"
+    private let hiddenGitHubReposDefaultsKey = "LCGitHubHiddenRepoSources"
 
     func isEnabled(_ item: SourceItem) -> Bool {
         !disabledSourceURLs.contains(item.url.absoluteString)
@@ -224,8 +228,24 @@ final class AltStoreSourcesViewModel: ObservableObject {
 
     func removeGitHubRepo(_ repo: String) {
         githubRepos.removeAll { $0 == repo }
+        hiddenGitHubRepos.remove(repo)
         githubHome[repo] = nil
         UserDefaults.standard.set(githubRepos, forKey: githubReposDefaultsKey)
+        UserDefaults.standard.set(Array(hiddenGitHubRepos), forKey: hiddenGitHubReposDefaultsKey)
+    }
+
+    // Custom v36: 显示开关 for GitHub repos.
+    func isGitHubRepoVisible(_ repo: String) -> Bool {
+        !hiddenGitHubRepos.contains(repo)
+    }
+
+    func setGitHubRepoVisible(_ visible: Bool, repo: String) {
+        if visible {
+            hiddenGitHubRepos.remove(repo)
+        } else {
+            hiddenGitHubRepos.insert(repo)
+        }
+        UserDefaults.standard.set(Array(hiddenGitHubRepos), forKey: hiddenGitHubReposDefaultsKey)
     }
 
     // Custom v27: GitHub repos on the store home. Latest release
@@ -240,7 +260,7 @@ final class AltStoreSourcesViewModel: ObservableObject {
         var isLoading = false
         var error: String?
         var release: GitHubRelease? {
-            releases.first { !$0.ipaAssets.isEmpty } ?? releases.first
+            releases.first { !$0.assets.isEmpty } ?? releases.first
         }
     }
     @Published private(set) var githubHome: [String: GitHubHomeItem] = [:]
@@ -431,6 +451,7 @@ final class AltStoreSourcesViewModel: ObservableObject {
         let defaults = UserDefaults.standard
         disabledSourceURLs = Set(defaults.array(forKey: disabledDefaultsKey) as? [String] ?? [])
         githubRepos = defaults.array(forKey: githubReposDefaultsKey) as? [String] ?? []
+        hiddenGitHubRepos = Set(defaults.array(forKey: hiddenGitHubReposDefaultsKey) as? [String] ?? [])
         let stored = defaults.array(forKey: defaultsKey) as? [String] ?? []
         let urls = stored.compactMap { URL(string: $0) }
         self.sources = urls.map { SourceItem(url: $0, isLoading: false) }
@@ -833,7 +854,8 @@ struct LCSourcesView: View {
     // by the search query like source apps.
     private var visibleGitHubRepos: [String] {
         guard selectedSourceURL == nil else { return [] }
-        let repos = selectedGitHubRepo.flatMap { viewModel.githubRepos.contains($0) ? [$0] : nil } ?? viewModel.githubRepos
+        let shown = viewModel.githubRepos.filter { viewModel.isGitHubRepoVisible($0) }
+        let repos = selectedGitHubRepo.flatMap { shown.contains($0) ? [$0] : nil } ?? shown
         let query = searchContext.debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return repos }
         return repos.filter { $0.lowercased().contains(query.lowercased()) }
@@ -1030,7 +1052,7 @@ struct LCSourcesView: View {
                     }
                 }
                 // Custom v27: one chip per added GitHub repo.
-                ForEach(viewModel.githubRepos, id: \.self) { repo in
+                ForEach(viewModel.githubRepos.filter { viewModel.isGitHubRepoVisible($0) }, id: \.self) { repo in
                     LCCategoryChip(title: repo,
                                    selected: selectedGitHubRepo == repo) {
                         selectedSourceURL = nil
@@ -1368,14 +1390,28 @@ private struct ManageSourcesSheet: View {
                             }
                         }
                         .onMove { viewModel.moveSources(fromOffsets: $0, toOffset: $1) }
+                    }
+                } header: {
+                    Text("lc.sources.manage.current".loc)
+                }
+
+                // Custom v36: GitHub repos in their OWN section —
+                // a second ForEach+onMove inside the sources
+                // section never got drag handles on device, so
+                // repos could not be reordered. Own section =
+                // drag reorder works; 显示开关 hides a repo from
+                // the store home without removing it.
+                if !viewModel.githubRepos.isEmpty {
+                    Section {
                         ForEach(viewModel.githubRepos, id: \.self) { repo in
-                            HStack(alignment: .top, spacing: 12) {
+                            HStack(alignment: .center, spacing: 12) {
                                 Image(systemName: "chevron.left.forwardslash.chevron.right")
                                     .frame(width: 36, height: 36)
                                     .foregroundStyle(.secondary)
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(repo)
                                         .bold()
+                                        .lineLimit(1)
                                     Text("GitHub 仓库源".loc)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
@@ -1385,6 +1421,13 @@ private struct ManageSourcesSheet: View {
                                     githubRepoToOpen = repo
                                 }
                                 .buttonStyle(.bordered)
+                                .font(.caption)
+                                Toggle("", isOn: Binding(
+                                    get: { viewModel.isGitHubRepoVisible(repo) },
+                                    set: { viewModel.setGitHubRepoVisible($0, repo: repo) }
+                                ))
+                                .labelsHidden()
+                                .accessibilityLabel("在商店显示".loc)
                             }
                             .swipeActions(edge: .trailing) {
                                 Button(role: .destructive) {
@@ -1395,9 +1438,11 @@ private struct ManageSourcesSheet: View {
                             }
                         }
                         .onMove { viewModel.moveGitHubRepos(fromOffsets: $0, toOffset: $1) }
+                    } header: {
+                        Text("GitHub 仓库源".loc)
+                    } footer: {
+                        Text("点右上角「编辑」拖动排序；开关关掉的仓库不在商店首页显示。".loc)
                     }
-                } header: {
-                    Text("lc.sources.manage.current".loc)
                 }
 
                 // Custom v10: recommended sources, tap 添加 to subscribe.
@@ -2353,8 +2398,8 @@ private struct LCGitHubHomeSectionView: View {
 
             if isExpanded {
                 if let releases = item?.releases, !releases.isEmpty {
-                    if releases.allSatisfy({ $0.ipaAssets.isEmpty }) {
-                        Text("这个仓库的发行版里没有 IPA 安装包。".loc)
+                    if releases.allSatisfy({ $0.assets.isEmpty }) {
+                        Text("这个仓库的发行版里没有可下载文件。".loc)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -2404,14 +2449,22 @@ private struct LCGitHubHomeSectionView: View {
             isPresented: $showInstallOrExport,
             titleVisibility: .visible
         ) {
-            Button("安装到容器".loc) { installDownloaded() }
-            // Custom v32: hand the IPA to the 证书签名 tab.
-            Button("移动到p12签名".loc) { moveToCertSign() }
+            // Custom v36: non-IPA downloads only offer 保存本地.
+            if downloadedFileIsIPA {
+                Button("安装到容器".loc) { installDownloaded() }
+                // Custom v32: hand the IPA to the 证书签名 tab.
+                Button("移动到p12签名".loc) { moveToCertSign() }
+            }
             Button("保存本地".loc) { exportDownloaded() }
             Button("lc.common.cancel".loc, role: .cancel) { discardDownloaded() }
         } message: {
             Text(downloadedFile?.lastPathComponent ?? "")
         }
+    }
+
+    private var downloadedFileIsIPA: Bool {
+        guard let ext = downloadedFile?.pathExtension.lowercased() else { return false }
+        return ext == "ipa" || ext == "tipa"
     }
 
     private func releaseBlock(_ release: GitHubRelease) -> some View {
@@ -2429,7 +2482,9 @@ private struct LCGitHubHomeSectionView: View {
                 Button("发行说明".loc) { detailRelease = release }
                     .font(.caption)
             }
-            ForEach(release.ipaAssets) { asset in
+            // Custom v36: every asset is downloadable, not
+            // just IPA/TIPA (plugins, deb, zip, ...).
+            ForEach(release.assets) { asset in
                 assetRow(asset)
             }
         }

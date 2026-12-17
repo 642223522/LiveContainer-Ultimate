@@ -110,6 +110,13 @@ struct GitHubRelease: Codable, Identifiable {
             case size
             case browserDownloadUrl = "browser_download_url"
         }
+
+        // Custom v36: all assets are listed/downloadable;
+        // only IPA/TIPA gets install/move options afterwards.
+        var isIPA: Bool {
+            let lower = name.lowercased()
+            return lower.hasSuffix(".ipa") || lower.hasSuffix(".tipa")
+        }
     }
 
     let tagName: String
@@ -130,10 +137,7 @@ struct GitHubRelease: Codable, Identifiable {
     }
 
     var ipaAssets: [Asset] {
-        assets.filter {
-            let lower = $0.name.lowercased()
-            return lower.hasSuffix(".ipa") || lower.hasSuffix(".tipa")
-        }
+        assets.filter { $0.isIPA }
     }
 
     /// Custom v27: shared fetch (token-aware) for the releases page
@@ -258,16 +262,16 @@ struct LCGitHubReleasesView: View {
                     }
                     .padding()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if releases.allSatisfy({ $0.ipaAssets.isEmpty }) {
-                    Text("这个仓库的发行版里没有 IPA 安装包。".loc)
+                } else if releases.allSatisfy({ $0.assets.isEmpty }) {
+                    Text("这个仓库的发行版里没有可下载文件。".loc)
                         .foregroundStyle(.secondary)
                         .padding()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     List {
-                        ForEach(releases.filter { !$0.ipaAssets.isEmpty }) { release in
+                        ForEach(releases.filter { !$0.assets.isEmpty }) { release in
                             Section {
-                                ForEach(release.ipaAssets) { asset in
+                                ForEach(release.assets) { asset in
                                     assetRow(asset)
                                 }
                             } header: {
@@ -310,12 +314,15 @@ struct LCGitHubReleasesView: View {
             isPresented: $showInstallOrExport,
             titleVisibility: .visible
         ) {
-            Button("安装到容器".loc) {
-                installDownloaded()
-            }
-            // Custom v32: hand the IPA to the 证书签名 tab.
-            Button("移动到p12签名".loc) {
-                moveToCertSign()
+            // Custom v36: non-IPA downloads only offer 保存本地.
+            if downloadedFileIsIPA {
+                Button("安装到容器".loc) {
+                    installDownloaded()
+                }
+                // Custom v32: hand the IPA to the 证书签名 tab.
+                Button("移动到p12签名".loc) {
+                    moveToCertSign()
+                }
             }
             Button("保存本地".loc) {
                 exportDownloaded()
@@ -339,6 +346,11 @@ struct LCGitHubReleasesView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: toastMessage)
+    }
+
+    private var downloadedFileIsIPA: Bool {
+        guard let ext = downloadedFile?.pathExtension.lowercased() else { return false }
+        return ext == "ipa" || ext == "tipa"
     }
 
     private func showToast(_ message: String) {
@@ -514,10 +526,10 @@ struct GitHubReleaseDetailView: View {
                         Text("这个发行版没有说明。".loc)
                             .foregroundStyle(.secondary)
                     }
-                    if !release.ipaAssets.isEmpty {
+                    if !release.assets.isEmpty {
                         Divider()
-                        Text("安装包".loc).bold()
-                        ForEach(release.ipaAssets) { asset in
+                        Text("文件".loc).bold()
+                        ForEach(release.assets) { asset in
                             HStack(spacing: 12) {
                                 Image(systemName: "shippingbox")
                                     .foregroundStyle(.secondary)

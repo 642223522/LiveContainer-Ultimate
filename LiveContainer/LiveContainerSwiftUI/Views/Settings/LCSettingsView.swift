@@ -150,20 +150,6 @@ struct LCSettingsView: View {
                         .padding(.vertical, 2)
                     }
 
-                    if UserDefaults.sideStoreExist() {
-                        Button {
-                            LCUtils.openSideStoreWithLoopbackCheck(autoRefreshAll: true)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Label("一键检测回环并刷新 SideStore".loc, systemImage: "arrow.triangle.2.circlepath.circle.fill")
-                                Text("代理本地回环已通直接刷新，不通时自动用 LocalDevVPN 兜底".loc)
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                            .padding(.vertical, 2)
-                        }
-                    }
-
                     NavigationLink {
                         LCLazyNavigationDestination {
                             LCLoopbackProxyGuideView()

@@ -152,16 +152,6 @@ struct LCPerformanceJITCenterView: View {
                     }
                 }
 
-                if UserDefaults.sideStoreExist() {
-                    Button {
-                        triggerOneTapSideStoreRefresh()
-                    } label: {
-                        Label("一键检测回环并刷新内置 SideStore".loc, systemImage: "arrow.triangle.2.circlepath.circle.fill")
-                            .font(.headline)
-                    }
-                    .disabled(isBusy)
-                }
-
                 NavigationLink {
                     LCLazyNavigationDestination {
                         LCLoopbackProxyGuideView()

@@ -463,6 +463,8 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     // Custom v10 container home state.
     @AppStorage("LCContainerViewMode", store: LCUtils.appGroupUserDefault) private var containerViewMode = "grid"
     @State private var selectedCategory: String? = nil
+    // Custom v36: home-screen style horizontal paging grid.
+    @State private var gridPage = 0
     @State private var storePresent = false
     @State private var categoryManagePresent = false
     @State private var pendingSourceURL: URL? = nil
@@ -545,31 +547,30 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                         VStack(spacing: 10) {
                             containerHeader
                             categoryChipsRow
-                            ScrollView {
-                                NavigationLink(
-                                    destination: navigateTo,
-                                    isActive: $isNavigationActive,
-                                    label: {
-                                        EmptyView()
-                                })
-                                .hidden()
-
-                                appsContent
-                                hiddenAppsContent
-
-                                let appCount = sharedModel.isHiddenAppUnlocked ? filteredApps.count + filteredHiddenApps.count : filteredApps.count
-                                Text(appCount > 0 || searchContext.debouncedQuery != "" ? "lc.appList.appCounter %lld".localizeWithFormat(appCount) : (sharedModel.multiLCStatus == 2 ? "lc.appList.convertToSharedToShowInLC2".loc : "lc.appList.installTip".loc))
-                                    .padding(.horizontal)
-                                    .foregroundStyle(.gray)
-                                    .onTapGesture(count: 3) {
-                                        Task { await authenticateUser() }
+                            NavigationLink(
+                                destination: navigateTo,
+                                isActive: $isNavigationActive,
+                                label: {
+                                    EmptyView()
+                            })
+                            .hidden()
+                            // Custom v36: grid mode pages horizontally
+                            // like the iOS home screen (swipe left/
+                            // right, dots below); list mode keeps
+                            // the vertical scroll.
+                            if containerViewMode == "grid" {
+                                pagingGridContent
+                            } else {
+                                ScrollView {
+                                    appsContent
+                                    hiddenAppsContent
+                                    appCounterText
+                                    if sharedModel.multiLCStatus == 2 {
+                                        Text("lc.appList.manageInPrimaryTip".loc).foregroundStyle(.gray).padding()
                                     }
-
-                                if sharedModel.multiLCStatus == 2 {
-                                    Text("lc.appList.manageInPrimaryTip".loc).foregroundStyle(.gray).padding()
                                 }
+                                .coordinateSpace(name: "scroll")
                             }
-                            .coordinateSpace(name: "scroll")
                         }
                     }
                     .onAppear {
@@ -2042,6 +2043,83 @@ extension LCAppListView {
                 .buttonStyle(.plain)
             }
             .padding(.horizontal)
+        }
+    }
+
+    private var appCounterText: some View {
+        let appCount = sharedModel.isHiddenAppUnlocked ? filteredApps.count + filteredHiddenApps.count : filteredApps.count
+        return Text(appCount > 0 || searchContext.debouncedQuery != "" ? "lc.appList.appCounter %lld".localizeWithFormat(appCount) : (sharedModel.multiLCStatus == 2 ? "lc.appList.convertToSharedToShowInLC2".loc : "lc.appList.installTip".loc))
+            .padding(.horizontal)
+            .foregroundStyle(.gray)
+            .onTapGesture(count: 3) {
+                Task { await authenticateUser() }
+            }
+    }
+
+    /// Custom v36: home-screen paging grid. Page size follows
+    /// the actual area (foldable inner/outer, split view):
+    /// columns from width, rows from height, cell ~76x98.
+    /// Unlocked hidden apps join the pages; locked hidden apps
+    /// collapse to a tap-to-unlock banner under the dots.
+    @ViewBuilder
+    var pagingGridContent: some View {
+        GeometryReader { geo in
+            let columns = max(1, Int((geo.size.width - 32 + 12) / 88))
+            let rows = max(1, Int((geo.size.height - 70 + 16) / 114))
+            let perPage = max(1, columns * rows)
+            let apps = filteredApps + (sharedModel.isHiddenAppUnlocked ? filteredHiddenApps : [])
+            let pages: [[LCAppModel]] = stride(from: 0, to: max(apps.count, 1), by: perPage).map {
+                Array(apps[$0..<min($0 + perPage, apps.count)])
+            }
+            VStack(spacing: 6) {
+                TabView(selection: $gridPage) {
+                    ForEach(Array(pages.enumerated()), id: \.offset) { index, pageApps in
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: columns),
+                                  alignment: .leading, spacing: 16) {
+                            ForEach(pageApps, id: \.self) { app in
+                                LCAppGridCell(model: app)
+                                    .onTapGesture { launchGuest(app) }
+                                    .contextMenu { appContextMenu(app) }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .tag(index)
+                    }
+                }
+                .tabViewStyle(.page(indexDisplayMode: .never))
+                if pages.count > 1 {
+                    HStack(spacing: 7) {
+                        ForEach(pages.indices, id: \.self) { index in
+                            Circle()
+                                .fill(index == gridPage ? Color.primary : Color.secondary.opacity(0.35))
+                                .frame(width: 7, height: 7)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                if !sharedModel.isHiddenAppUnlocked && sharedModel.hiddenApps.count > 0 {
+                    Text("lc.appList.hiddenApps".loc)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .onTapGesture {
+                            Task { await authenticateUser() }
+                        }
+                }
+                appCounterText
+                    .font(.footnote)
+                if sharedModel.multiLCStatus == 2 {
+                    Text("lc.appList.manageInPrimaryTip".loc)
+                        .font(.footnote)
+                        .foregroundStyle(.gray)
+                }
+            }
+            .onChange(of: pages.count) { count in
+                if gridPage >= count { gridPage = max(0, count - 1) }
+            }
+            .onChange(of: searchContext.debouncedQuery) { _ in gridPage = 0 }
+            .onChange(of: selectedCategory) { _ in gridPage = 0 }
         }
     }
 
