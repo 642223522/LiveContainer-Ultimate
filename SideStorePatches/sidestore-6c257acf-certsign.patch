@@ -1,7 +1,7 @@
 diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthManager.swift
 --- a/SideStore/Core/Auth/AuthManager.swift
 +++ b/SideStore/Core/Auth/AuthManager.swift
-@@ -570,9 +570,428 @@
+@@ -570,9 +570,443 @@
              DispatchQueue.global(qos: .utility).async {
                  while !group.progress.isFinished && !group.progress.isCancelled {
                      Thread.sleep(forTimeInterval: 1)
@@ -255,7 +255,13 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +        // executable (no LoadControl loader in this build, so
 +        // direct-inject off means copy only).
 +        if let plugins = options["plugins"] as? [String], !plugins.isEmpty {
-+            let frameworks = appURL.appendingPathComponent("Frameworks", isDirectory: true)
++            // Custom v34: global inject folder / method /
++            // also-inject-extensions settings.
++            let injectFolder = config["injectFolder"] as? String ?? "Frameworks"
++            let injectMethod = config["injectMethod"] as? String ?? "@executable_path"
++            let frameworks = injectFolder.isEmpty
++                ? appURL
++                : appURL.appendingPathComponent(injectFolder, isDirectory: true)
 +            try fm.createDirectory(at: frameworks, withIntermediateDirectories: true)
 +            let directInject = config["directInject"] as? Bool ?? true
 +            let executableName = info["CFBundleExecutable"] as? String ?? ""
@@ -266,9 +272,23 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +                try? fm.removeItem(at: destination)
 +                try fm.copyItem(at: source, to: destination)
 +                if directInject, !executableName.isEmpty {
++                    let relative = injectFolder.isEmpty
++                        ? (name as NSString).lastPathComponent
++                        : "\(injectFolder)/\((name as NSString).lastPathComponent)"
 +                    try lcCertSignInjectDylib(
 +                        executable: appURL.appendingPathComponent(executableName),
-+                        loadPath: "@executable_path/Frameworks/\((name as NSString).lastPathComponent)")
++                        loadPath: "\(injectMethod)/\(relative)")
++                    if config["injectExtensions"] as? Bool == true {
++                        for bundle in nested {
++                            guard let nestedInfo = try? lcCertSignReadPlist(
++                                    bundle.appendingPathComponent("Info.plist")),
++                                  let nestedExec = nestedInfo["CFBundleExecutable"] as? String,
++                                  !nestedExec.isEmpty else { continue }
++                            try? lcCertSignInjectDylib(
++                                executable: bundle.appendingPathComponent(nestedExec),
++                                loadPath: "@executable_path/../../\(relative)")
++                        }
++                    }
 +                }
 +            }
 +        }

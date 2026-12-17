@@ -452,6 +452,34 @@ final class LCCertSignModel: ObservableObject {
         didSet { UserDefaults.standard.set(debAutoAttach, forKey: "LCCertSignDebAutoAttach") }
     }
     @Published var debPlugins: [LCCertSignDebPlugin] = []
+    // Custom v34: global 签名配置 (defaults for new projects).
+    @Published var globalCompression: String = UserDefaults.standard.string(forKey: "LCCertSignCompression") ?? "快速" {
+        didSet { UserDefaults.standard.set(globalCompression, forKey: "LCCertSignCompression") }
+    }
+    @Published var globalInstallAfterSign: Bool = UserDefaults.standard.bool(forKey: "LCCertSignInstallAfterSign") {
+        didSet { UserDefaults.standard.set(globalInstallAfterSign, forKey: "LCCertSignInstallAfterSign") }
+    }
+    @Published var globalInjectExtensions: Bool = UserDefaults.standard.bool(forKey: "LCCertSignInjectExtensions") {
+        didSet { UserDefaults.standard.set(globalInjectExtensions, forKey: "LCCertSignInjectExtensions") }
+    }
+    @Published var globalInjectMethod: String = UserDefaults.standard.string(forKey: "LCCertSignInjectMethod") ?? "@executable_path" {
+        didSet { UserDefaults.standard.set(globalInjectMethod, forKey: "LCCertSignInjectMethod") }
+    }
+    @Published var globalInjectFolder: String = UserDefaults.standard.string(forKey: "LCCertSignInjectFolder") ?? "Frameworks" {
+        didSet { UserDefaults.standard.set(globalInjectFolder, forKey: "LCCertSignInjectFolder") }
+    }
+    @Published var globalRemoveJump: Bool = UserDefaults.standard.bool(forKey: "LCCertSignDefaultRemoveJump") {
+        didSet { UserDefaults.standard.set(globalRemoveJump, forKey: "LCCertSignDefaultRemoveJump") }
+    }
+    @Published var globalFixWhiteIcon: Bool = UserDefaults.standard.bool(forKey: "LCCertSignDefaultFixWhite") {
+        didSet { UserDefaults.standard.set(globalFixWhiteIcon, forKey: "LCCertSignDefaultFixWhite") }
+    }
+    @Published var globalFixDarkIcon: Bool = UserDefaults.standard.bool(forKey: "LCCertSignDefaultFixDark") {
+        didSet { UserDefaults.standard.set(globalFixDarkIcon, forKey: "LCCertSignDefaultFixDark") }
+    }
+    @Published var globalDeleteAfterInstall: Bool = UserDefaults.standard.bool(forKey: "LCCertSignDeleteAfterInstall") {
+        didSet { UserDefaults.standard.set(globalDeleteAfterInstall, forKey: "LCCertSignDeleteAfterInstall") }
+    }
     @Published var toast: String? = nil
 
     func showToast(_ text: String) {
@@ -499,6 +527,9 @@ final class LCCertSignModel: ObservableObject {
             )
             project.editName = project.appName
             project.editBundleID = project.bundleID
+            project.removeJump = globalRemoveJump
+            project.fixWhiteIcon = globalFixWhiteIcon
+            project.fixDarkIcon = globalFixDarkIcon
             if certificates.count == 1 {
                 project.certID = certificates[0].id
             }
@@ -665,6 +696,10 @@ final class LCCertSignModel: ObservableObject {
                     "fixWhiteIcon": project.fixWhiteIcon,
                     "fixDarkIcon": project.fixDarkIcon,
                     "fixFileImport": project.fixFileImport,
+                    "injectExtensions": globalInjectExtensions,
+                    "injectMethod": globalInjectMethod,
+                    "injectFolder": globalInjectFolder,
+                    "compression": globalCompression,
                 ],
             ]
             if !project.editName.isEmpty, project.editName != project.appName {
@@ -773,6 +808,9 @@ final class LCCertSignModel: ObservableObject {
             resultMessage = cert == nil
                 ? "修改完成，已放进「应用」。仅修改配置（不签名）装到桌面会被系统拒绝，装到容器没问题。"
                 : "签名完成，已放进「应用」。"
+            if globalInstallAfterSign, cert != nil {
+                await installOutputToDesktop(record)
+            }
             return true
         } catch {
             resultMessage = "失败：\(error.localizedDescription)"
@@ -824,6 +862,9 @@ final class LCCertSignModel: ObservableObject {
                 return
             }
             resultMessage = "已安装到桌面：\(result["bundleID"] as? String ?? output.bundleID)"
+            if globalDeleteAfterInstall {
+                deleteOutput(output)
+            }
         } catch {
             resultMessage = "安装到桌面失败：\(error.localizedDescription)"
         }
@@ -873,6 +914,11 @@ final class LCCertSignModel: ObservableObject {
                                             object: ["url": installURL])
         }
         resultMessage = "正在安装到容器"
+        if globalDeleteAfterInstall {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                self.deleteOutput(output)
+            }
+        }
     }
 
     func shareOutput(_ output: LCCertSignOutput) {
@@ -1578,6 +1624,7 @@ struct LCCertSignSettingsView: View {
     @State private var certName: String = ""
     @State private var errorMessage: String? = nil
     @State private var choosingDeb = false
+    @State private var certExpanded = false
 
     var body: some View {
         List {
@@ -1610,7 +1657,75 @@ struct LCCertSignSettingsView: View {
                 Button("导入") { importCertificate() }
                     .disabled(p12Data == nil || provisionData == nil)
             }
-            Section("已导入证书") {
+            Section {
+                if certExpanded {
+                    if model.certificates.isEmpty {
+                        Text("还没有证书")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(model.certificates) { cert in
+                        NavigationLink {
+                            LCCertSignCertDetailFullView(model: model, certID: cert.id)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(cert.name)
+                                Text("\(cert.teamName) · \(cert.isWildcard ? "通配符 \(cert.provisionBundleID)" : cert.provisionBundleID)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                if let expiry = cert.provisionExpiry {
+                                    Text("描述文件到期 \(LCCertSignView.dateText(expiry))")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                    .onDelete { offsets in
+                        for index in offsets {
+                            LCCertSignKeychain.delete(id: model.certificates[index].id)
+                        }
+                        model.reloadCertificates()
+                    }
+                }
+            } header: {
+                Button {
+                    withAnimation { certExpanded.toggle() }
+                } label: {
+                    HStack {
+                        Text("当前证书\(model.certificates.first.map { "：\($0.name)" } ?? "")")
+                        Spacer()
+                        Image(systemName: certExpanded ? "chevron.up" : "chevron.down")
+                    }
+                    .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            Section("签名配置") {
+                Picker("压缩级别", selection: $model.globalCompression) {
+                    Text("快速").tag("快速")
+                    Text("标准").tag("标准")
+                    Text("最高").tag("最高")
+                }
+                Toggle("签名完成安装", isOn: $model.globalInstallAfterSign)
+                Toggle("直接注入插件（同时注入扩展）", isOn: $model.globalInjectExtensions)
+                Picker("默认注入方式", selection: $model.globalInjectMethod) {
+                    Text("@executable_path").tag("@executable_path")
+                    Text("@loader_path").tag("@loader_path")
+                    Text("@rpath").tag("@rpath")
+                }
+                Picker("注入文件夹", selection: $model.globalInjectFolder) {
+                    Text("Frameworks").tag("Frameworks")
+                    Text("根目录").tag("")
+                }
+                Toggle("移除应用跳转", isOn: $model.globalRemoveJump)
+                Toggle("修复白色图标", isOn: $model.globalFixWhiteIcon)
+                Toggle("修复深色图标", isOn: $model.globalFixDarkIcon)
+                Toggle("安装后自动删除", isOn: $model.globalDeleteAfterInstall)
+                Text("以上是新项目的默认值；压缩级别当前引擎固定快速打包，标准/最高先存设置。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Section("全部证书") {
                 if model.certificates.isEmpty {
                     Text("还没有证书")
                         .foregroundStyle(.secondary)
