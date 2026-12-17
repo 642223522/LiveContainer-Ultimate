@@ -322,6 +322,10 @@ struct LCCertSignProject: Identifiable, Codable {
     var newPluginFirst: Bool = false
     var gameMode: Bool = false
     var minOS: String = ""
+    var fixWhiteIcon: Bool = false
+    var fixDarkIcon: Bool = false
+    var fixFileImport: Bool = false
+    var entitlementsFile: String = ""
     var certID: String? = nil
 }
 
@@ -579,6 +583,9 @@ final class LCCertSignModel: ObservableObject {
                     "removeEmbedded": project.removeEmbedded,
                     "gameMode": project.gameMode,
                     "minOS": project.minOS,
+                    "fixWhiteIcon": project.fixWhiteIcon,
+                    "fixDarkIcon": project.fixDarkIcon,
+                    "fixFileImport": project.fixFileImport,
                 ],
             ]
             if !project.editName.isEmpty, project.editName != project.appName {
@@ -600,6 +607,14 @@ final class LCCertSignModel: ObservableObject {
                     pluginNames.append(name)
                 }
                 options["plugins"] = pluginNames
+            }
+            if !project.entitlementsFile.isEmpty {
+                let entURL = LCCertSignStore.projectDir(project.id)
+                    .appendingPathComponent(project.entitlementsFile)
+                if let entData = try? Data(contentsOf: entURL),
+                   let entText = String(data: entData, encoding: .utf8) {
+                    options["entitlementsPlist"] = entText
+                }
             }
             if let cert {
                 let p12URL = guestInbox.appendingPathComponent("cert.p12")
@@ -1043,6 +1058,7 @@ struct LCCertSignProjectDetailView: View {
     let projectID: String
     @State private var project: LCCertSignProject? = nil
     @State private var choosingPlugin = false
+    @State private var choosingEntitlements = false
     @State private var showMoreMenu = false
 
     var body: some View {
@@ -1078,6 +1094,22 @@ struct LCCertSignProjectDetailView: View {
             addPlugins(urls)
         }, onDismiss: {
             choosingPlugin = false
+        })
+        .betterFileImporter(isPresented: $choosingEntitlements,
+                            types: [UTType(filenameExtension: "entitlements") ?? .data,
+                                    UTType(filenameExtension: "plist") ?? .data],
+                            multiple: false, callback: { urls in
+            guard let url = urls.first, let current = project else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            let destination = LCCertSignStore.projectDir(current.id)
+                .appendingPathComponent(url.lastPathComponent)
+            try? FileManager.default.removeItem(at: destination)
+            if (try? FileManager.default.copyItem(at: url, to: destination)) != nil {
+                update { $0.entitlementsFile = url.lastPathComponent }
+            }
+            if scoped { url.stopAccessingSecurityScopedResource() }
+        }, onDismiss: {
+            choosingEntitlements = false
         })
         .onAppear {
             project = model.projects.first { $0.id == projectID }
@@ -1281,13 +1313,40 @@ struct LCCertSignProjectDetailView: View {
                 .frame(width: 90)
                 .keyboardType(.decimalPad)
             }
+            configToggle("修复白色图标", "重写图标引用，修复图标变白色",
+                         get: { self.project?.fixWhiteIcon ?? false },
+                         set: { value in update { $0.fixWhiteIcon = value } })
+            configToggle("修复深色图标", "恢复 iOS 18 自动深浅色切换",
+                         get: { self.project?.fixDarkIcon ?? false },
+                         set: { value in update { $0.fixDarkIcon = value } })
+            configToggle("修复文件导入", "补文档浏览器声明，修复自签名 App 文件选择器没反应",
+                         get: { self.project?.fixFileImport ?? false },
+                         set: { value in update { $0.fixFileImport = value } })
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("修复白色/深色图标 · 修复文件导入 · Entitlements")
-                        .foregroundStyle(.secondary)
-                    Text("下一版再加，这版先不做")
+                    Text("Entitlements")
+                    Text("仅在证书签名时生效，描述文件授权的项才合并")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let name = self.project?.entitlementsFile, !name.isEmpty {
+                    Text(name)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Button(role: .destructive) {
+                        if let current = self.project {
+                            try? FileManager.default.removeItem(
+                                at: LCCertSignStore.projectDir(current.id).appendingPathComponent(name))
+                        }
+                        update { $0.entitlementsFile = "" }
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                } else {
+                    Button("导入") { choosingEntitlements = true }
                 }
             }
         }

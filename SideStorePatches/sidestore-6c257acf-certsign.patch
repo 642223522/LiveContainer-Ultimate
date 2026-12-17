@@ -1,7 +1,7 @@
 diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthManager.swift
 --- a/SideStore/Core/Auth/AuthManager.swift
 +++ b/SideStore/Core/Auth/AuthManager.swift
-@@ -570,9 +570,324 @@
+@@ -570,9 +570,413 @@
              DispatchQueue.global(qos: .utility).async {
                  while !group.progress.isFinished && !group.progress.isCancelled {
                      Thread.sleep(forTimeInterval: 1)
@@ -99,6 +99,16 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +                                   name: profile.teamName,
 +                                   type: .organization)
 +                let signer = ALTSigner(team: team, certificate: certificate)
++                // Custom v33: custom entitlements file (host
++                // passes plist text). SideSign merges only keys
++                // the provisioning profile authorizes.
++                if let entitlementsPlist = options["entitlementsPlist"] as? String,
++                   !entitlementsPlist.isEmpty {
++                    UserDefaults.standard.set(entitlementsPlist, forKey: "lcCustomEntitlementsPlist")
++                } else {
++                    UserDefaults.standard.removeObject(forKey: "lcCustomEntitlementsPlist")
++                }
++                defer { UserDefaults.standard.removeObject(forKey: "lcCustomEntitlementsPlist") }
 +                try await signer.signApp(at: appURL, provisioningProfiles: [profile], progress: nil)
 +            }
 +
@@ -157,6 +167,15 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +        if config["fileAccess"] as? Bool == true {
 +            info["UIFileSharingEnabled"] = true
 +            info["LSSupportsOpeningDocumentsInPlace"] = true
++            info["UISupportsDocumentBrowser"] = true
++        }
++        if config["fixFileImport"] as? Bool == true {
++            // Plist side of FileImportFix: declare document
++            // browser support so the picker works in sideloaded
++            // apps (the dylib half needs LCSign's bundled binary).
++            info["UISupportsDocumentBrowser"] = true
++            info["LSSupportsOpeningDocumentsInPlace"] = true
++            info["UIFileSharingEnabled"] = true
 +        }
 +        if config["removeJump"] as? Bool == true {
 +            info.removeValue(forKey: "CFBundleURLTypes")
@@ -170,8 +189,26 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +        if config["removeWatch"] as? Bool == true {
 +            try? fm.removeItem(at: appURL.appendingPathComponent("Watch"))
 +            try? fm.removeItem(at: appURL.appendingPathComponent("WatchPlaceholder"))
++            try? fm.removeItem(at: appURL.appendingPathComponent("com.apple.WatchPlaceholder"))
++        }
++        if config["fixWhiteIcon"] as? Bool == true || config["fixDarkIcon"] as? Bool == true {
++            lcCertSignFixIcons(appURL: appURL, info: &info,
++                               dark: config["fixDarkIcon"] as? Bool == true)
 +        }
 +        try lcCertSignWritePlist(info, to: infoURL)
++
++        // Custom v33: renamed app also in localized strings.
++        if let appName = options["appName"] as? String, !appName.isEmpty,
++           let items = try? fm.contentsOfDirectory(at: appURL, includingPropertiesForKeys: nil) {
++            for item in items where item.pathExtension == "lproj" {
++                let stringsURL = item.appendingPathComponent("InfoPlist.strings")
++                if var strings = try? lcCertSignReadPlist(stringsURL) {
++                    strings["CFBundleDisplayName"] = appName
++                    strings["CFBundleName"] = appName
++                    try? lcCertSignWritePlist(strings, to: stringsURL)
++                }
++            }
++        }
 +
 +        // Extensions / Watch apps: prefix-replace the bundle ID so
 +        // they stay under the main app, and strip stale signatures.
@@ -313,6 +350,58 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +            put32le(slice + 20, UInt32(sizeofcmds + cmdSize))
 +        }
 +        try Data(bytes).write(to: executable, options: .atomic)
++    }
++
++    // Icon reference repair: point CFBundleIcons at icon files
++    // that actually exist (white-icon cause: CFBundleIconName
++    // into a missing/renamed asset catalog, or alternate icons
++    // referencing deleted files). Dark: register an existing
++    // *Dark* icon file as alternate when present.
++    private static func lcCertSignFixIcons(appURL: URL, info: inout [String: Any], dark: Bool) {
++        let fm = FileManager.default
++        let items = (try? fm.contentsOfDirectory(at: appURL, includingPropertiesForKeys: nil)) ?? []
++        let pngs = items.filter { $0.pathExtension.lowercased() == "png" }
++        let iconPNGs = pngs.filter {
++            let name = $0.lastPathComponent.lowercased()
++            return name.contains("appicon") || name.contains("icon")
++        }
++        let hasAssets = fm.fileExists(atPath: appURL.appendingPathComponent("Assets.car").path)
++        var icons = info["CFBundleIcons"] as? [String: Any] ?? [:]
++        var primary = icons["CFBundlePrimaryIcon"] as? [String: Any] ?? [:]
++        if !hasAssets {
++            primary.removeValue(forKey: "CFBundleIconName")
++        }
++        let primaryFiles = iconPNGs
++            .filter { !$0.lastPathComponent.lowercased().contains("dark") }
++            .map { $0.deletingPathExtension().lastPathComponent }
++            .sorted()
++        if !primaryFiles.isEmpty {
++            primary["CFBundleIconFiles"] = primaryFiles
++        }
++        icons["CFBundlePrimaryIcon"] = primary
++        // Drop alternate icons whose files are gone.
++        if var alternates = icons["CFBundleAlternateIcons"] as? [String: Any] {
++            let existing = Set(pngs.map { $0.deletingPathExtension().lastPathComponent })
++            for (key, value) in alternates {
++                let files = (value as? [String: Any])?["CFBundleIconFiles"] as? [String] ?? []
++                if !files.isEmpty, files.allSatisfy({ !existing.contains($0) }) {
++                    alternates.removeValue(forKey: key)
++                }
++            }
++            icons["CFBundleAlternateIcons"] = alternates
++        }
++        if dark {
++            let darkFiles = iconPNGs
++                .filter { $0.lastPathComponent.lowercased().contains("dark") }
++                .map { $0.deletingPathExtension().lastPathComponent }
++                .sorted()
++            if !darkFiles.isEmpty {
++                var alternates = icons["CFBundleAlternateIcons"] as? [String: Any] ?? [:]
++                alternates["DarkIcon"] = ["CFBundleIconFiles": darkFiles]
++                icons["CFBundleAlternateIcons"] = alternates
++            }
++        }
++        info["CFBundleIcons"] = icons
 +    }
 +
 +    private static func lcCertSignReadPlist(_ url: URL) throws -> [String: Any]? {
