@@ -1,7 +1,7 @@
 diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthManager.swift
 --- a/SideStore/Core/Auth/AuthManager.swift
 +++ b/SideStore/Core/Auth/AuthManager.swift
-@@ -570,9 +570,446 @@
+@@ -570,9 +570,449 @@
              DispatchQueue.global(qos: .utility).async {
                  while !group.progress.isFinished && !group.progress.isCancelled {
                      Thread.sleep(forTimeInterval: 1)
@@ -55,6 +55,9 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +            return lcCertSignJSON(["ok": false, "error": "签名参数无效"])
 +        }
 +        let action = options["action"] as? String ?? "export"
++        // Custom v35: 压缩级别 快速 = stored, 标准 = deflate 6.
++        let compressionLevel: FileManager.CompressionLevel =
++            (options["compression"] as? String) == "标准" ? .standard : .none
 +        let inbox = documents.appendingPathComponent("LCCertSignInbox", isDirectory: true)
 +        let outbox = documents.appendingPathComponent("LCCertSignOutbox", isDirectory: true)
 +        let work = documents
@@ -130,7 +133,7 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +                if alreadySigned {
 +                    ipaBytes = try Data(contentsOf: ipaURL, options: .mappedIfSafe)
 +                } else {
-+                    let zipped = try fm.zipAppBundle(at: appURL, compressionLevel: .none)
++                    let zipped = try fm.zipAppBundle(at: appURL, compressionLevel: compressionLevel)
 +                    defer { try? fm.removeItem(at: zipped) }
 +                    ipaBytes = try Data(contentsOf: zipped, options: .mappedIfSafe)
 +                }
@@ -140,7 +143,7 @@ diff --git a/SideStore/Core/Auth/AuthManager.swift b/SideStore/Core/Auth/AuthMan
 +            }
 +
 +            progress("打包 IPA…")
-+            let zipped = try fm.zipAppBundle(at: appURL, compressionLevel: .none)
++            let zipped = try fm.zipAppBundle(at: appURL, compressionLevel: compressionLevel)
 +            let outputName = (options["output"] as? String).flatMap { $0.isEmpty ? nil : ($0 as NSString).lastPathComponent }
 +                ?? zipped.lastPathComponent
 +            let outputURL = outbox.appendingPathComponent(outputName)

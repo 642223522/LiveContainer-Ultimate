@@ -453,7 +453,11 @@ final class LCCertSignModel: ObservableObject {
     }
     @Published var debPlugins: [LCCertSignDebPlugin] = []
     // Custom v34: global 签名配置 (defaults for new projects).
-    @Published var globalCompression: String = UserDefaults.standard.string(forKey: "LCCertSignCompression") ?? "快速" {
+    @Published var globalCompression: String = {
+        // Custom v35: 最高 removed; migrate stored value.
+        let stored = UserDefaults.standard.string(forKey: "LCCertSignCompression") ?? "快速"
+        return stored == "标准" ? "标准" : "快速"
+    }() {
         didSet { UserDefaults.standard.set(globalCompression, forKey: "LCCertSignCompression") }
     }
     @Published var globalInstallAfterSign: Bool = UserDefaults.standard.bool(forKey: "LCCertSignInstallAfterSign") {
@@ -908,12 +912,13 @@ final class LCCertSignModel: ObservableObject {
             resultMessage = "安装到容器失败：副本写入后不存在"
             return
         }
+        // Custom v35: park in shared model and switch tabs; the
+        // container page consumes it once mounted through the
+        // same installFromUrl path as container + file install.
+        // (Notification + result alert raced the tab switch and
+        // the install silently never started.)
+        DataManager.shared.model.pendingContainerInstallURL = installURL
         DataManager.shared.model.selectedTab = .apps
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-            NotificationCenter.default.post(name: NSNotification.InstallAppNotification,
-                                            object: ["url": installURL])
-        }
-        resultMessage = "正在安装到容器"
         if globalDeleteAfterInstall {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
                 self.deleteOutput(output)
@@ -949,7 +954,19 @@ struct LCCertSignView: View {
 
     var body: some View {
         NavigationView {
-            ZStack(alignment: .topTrailing) {
+            VStack(spacing: 0) {
+                // Custom v35: fixed top toolbar capsule like the
+                // container tab （商店/列表/+), 项目/应用/设置/+ in
+                // one row — not a floating overlay, never covers
+                // the section title.
+                HStack {
+                    Text("证书签名")
+                        .font(.headline)
+                    Spacer()
+                    toolbarPill
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
                 Group {
                     switch model.section {
                     case .projects:
@@ -960,26 +977,8 @@ struct LCCertSignView: View {
                         LCCertSignSettingsView(model: model)
                     }
                 }
-                // Custom v34: pill sits in the top-right toolbar
-                // row next to +, adaptive to layout width.
-                floatingPill
-                    .padding(.top, 6)
-                    .padding(.trailing, model.section == .projects ? 56 : 12)
             }
-            .navigationTitle("证书签名")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                if model.section == .projects {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            choosingIPA = true
-                        } label: {
-                            Image(systemName: "plus")
-                        }
-                        .accessibilityLabel("导入 IPA")
-                    }
-                }
-            }
+            .navigationBarHidden(true)
             .overlay(alignment: .bottom) {
                 if let toast = model.toast {
                     Text(toast)
@@ -1029,9 +1028,8 @@ struct LCCertSignView: View {
         .navigationViewStyle(StackNavigationViewStyle())
     }
 
-    /// Floating adaptive pill （项目/应用/设置）: horizontal,
-    /// top-right next to the + toolbar button, container-style.
-    private var floatingPill: some View {
+    /// Top toolbar capsule （项目/应用/设置/+), container-style.
+    private var toolbarPill: some View {
         HStack(spacing: 4) {
             ForEach(LCCertSignModel.Section.allCases, id: \.self) { section in
                 Button {
@@ -1054,11 +1052,22 @@ struct LCCertSignView: View {
                 }
                 .buttonStyle(.plain)
             }
+            if model.section == .projects {
+                Button {
+                    choosingIPA = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(width: 36, height: 36)
+                        .foregroundStyle(Color.primary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("导入 IPA")
+            }
         }
         .padding(5)
         .background(
-            Capsule().fill(Color(uiColor: .secondarySystemBackground).opacity(0.92))
-                .shadow(color: .black.opacity(0.25), radius: 8, y: 2)
+            Capsule().fill(Color(uiColor: .secondarySystemBackground))
         )
     }
 
@@ -1256,6 +1265,7 @@ struct LCCertSignProjectDetailView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .navigationBarHidden(false)
         .navigationTitle("项目详情")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -1624,11 +1634,14 @@ struct LCCertSignSettingsView: View {
     @State private var certName: String = ""
     @State private var errorMessage: String? = nil
     @State private var choosingDeb = false
-    @State private var certExpanded = false
+    @State private var certBlockExpanded = true
 
     var body: some View {
         List {
-            Section("导入证书") {
+            // Custom v35: 导入证书 + 当前证书 whole block folds
+            // together under one arrow header.
+            Section {
+                if certBlockExpanded {
                 Button {
                     choosingP12 = true
                 } label: {
@@ -1656,9 +1669,9 @@ struct LCCertSignSettingsView: View {
                     .autocorrectionDisabled()
                 Button("导入") { importCertificate() }
                     .disabled(p12Data == nil || provisionData == nil)
-            }
-            Section {
-                if certExpanded {
+                Text("当前证书\(model.certificates.first.map { "：\($0.name)" } ?? "")")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
                     if model.certificates.isEmpty {
                         Text("还没有证书")
                             .foregroundStyle(.secondary)
@@ -1689,12 +1702,12 @@ struct LCCertSignSettingsView: View {
                 }
             } header: {
                 Button {
-                    withAnimation { certExpanded.toggle() }
+                    withAnimation { certBlockExpanded.toggle() }
                 } label: {
                     HStack {
-                        Text("当前证书\(model.certificates.first.map { "：\($0.name)" } ?? "")")
+                        Text("证书\(model.certificates.first.map { "：\($0.name)" } ?? "")")
                         Spacer()
-                        Image(systemName: certExpanded ? "chevron.up" : "chevron.down")
+                        Image(systemName: certBlockExpanded ? "chevron.up" : "chevron.down")
                     }
                     .foregroundStyle(.secondary)
                 }
@@ -1704,7 +1717,6 @@ struct LCCertSignSettingsView: View {
                 Picker("压缩级别", selection: $model.globalCompression) {
                     Text("快速").tag("快速")
                     Text("标准").tag("标准")
-                    Text("最高").tag("最高")
                 }
                 Toggle("签名完成安装", isOn: $model.globalInstallAfterSign)
                 Toggle("直接注入插件（同时注入扩展）", isOn: $model.globalInjectExtensions)
@@ -1721,38 +1733,9 @@ struct LCCertSignSettingsView: View {
                 Toggle("修复白色图标", isOn: $model.globalFixWhiteIcon)
                 Toggle("修复深色图标", isOn: $model.globalFixDarkIcon)
                 Toggle("安装后自动删除", isOn: $model.globalDeleteAfterInstall)
-                Text("以上是新项目的默认值；压缩级别当前引擎固定快速打包，标准/最高先存设置。")
+                Text("以上是新项目的默认值。压缩级别：快速不压缩打包最快，标准压缩后文件更小、打包稍慢。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            }
-            Section("全部证书") {
-                if model.certificates.isEmpty {
-                    Text("还没有证书")
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(model.certificates) { cert in
-                    NavigationLink {
-                        LCCertSignCertDetailFullView(model: model, certID: cert.id)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(cert.name)
-                            Text("\(cert.teamName) · \(cert.isWildcard ? "通配符 \(cert.provisionBundleID)" : cert.provisionBundleID)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            if let expiry = cert.provisionExpiry {
-                                Text("描述文件到期 \(LCCertSignView.dateText(expiry))")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-                .onDelete { offsets in
-                    for index in offsets {
-                        LCCertSignKeychain.delete(id: model.certificates[index].id)
-                    }
-                    model.reloadCertificates()
-                }
             }
             Section("插件") {
                 Toggle(isOn: $model.debAutoAttach) {
@@ -1909,6 +1892,7 @@ struct LCCertSignCertDetailView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .navigationBarHidden(false)
         .navigationTitle("证书详情")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -2001,6 +1985,7 @@ struct LCCertSignCertDetailFullView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .navigationBarHidden(false)
         .navigationTitle("证书详情")
         .navigationBarTitleDisplayMode(.inline)
         .overlay(alignment: .bottom) {

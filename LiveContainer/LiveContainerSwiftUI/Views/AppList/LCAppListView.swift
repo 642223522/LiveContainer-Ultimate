@@ -422,6 +422,9 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     @State var idInstallPendingURL: URL? = nil
     @State var idInstallExtensionCount: Int = 0
     @State var showIDExtensionPrompt = false
+    // Custom v35: self-overwrite ID install prompt + auto-exit.
+    @State var idSelfInstallPending: (url: URL, extensionChoice: String)? = nil
+    @State var showIDSelfInstallPrompt = false
     @State var errorShow = false
     @State var errorInfo = ""
     
@@ -759,11 +762,27 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         } message: {
             Text("这个 IPA 带 \(idInstallExtensionCount) 个扩展。保留扩展会占用更多 App ID 名额；用主描述文件不额外占名额。")
         }
+        // Custom v35: big persistent modal, only a button
+        // dismisses it; only for installing LC itself.
+        .alert("覆盖安装本容器？", isPresented: $showIDSelfInstallPrompt) {
+            Button("继续安装，提交后自动退出") {
+                if let pending = idSelfInstallPending {
+                    idSelfInstallPending = nil
+                    Task { await runIDSignInstall(pending.url, extensionChoice: pending.extensionChoice, autoExitWhenSubmitted: true) }
+                }
+            }
+            Button("取消", role: .cancel) { idSelfInstallPending = nil }
+        } message: {
+            Text("装的是 LiveContainer 本身。系统要等本应用退出才完成替换；继续后安装提交到系统会自动退出本应用，稍等一下再重新打开就是新版。")
+        }
         .alert("ID 签名安装", isPresented: Binding(
             get: { idInstallResult != nil },
             set: { if !$0 { idInstallResult = nil } }
         )) {
             Button("lc.common.ok".loc) { idInstallResult = nil }
+            if idInstallResult?.contains("退出 LiveContainer") == true {
+                Button("现在退出 LiveContainer") { exit(0) }
+            }
         } message: {
             Text(idInstallResult ?? "")
         }
@@ -905,6 +924,16 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             if let obj2 = obj.object as? [String: Any], let installUrl = obj2["url"] as? URL {
                 Task { await installFromUrl(urlStr: installUrl.absoluteString) }
             }
+        }
+        // Custom v35: cert-sign 安装到容器 parks the IPA in the
+        // shared model; consume it here once this page is mounted
+        // and selected, through the same installFromUrl path the
+        // container + file install uses.
+        .onChange(of: sharedModel.pendingContainerInstallURL) { _ in
+            consumePendingContainerInstall()
+        }
+        .onChange(of: sharedModel.selectedTab) { tab in
+            if tab == .apps { consumePendingContainerInstall() }
         }
 
     }
@@ -1050,6 +1079,28 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     // headlessly. Same account/cert pool; quota and pipeline
     // errors surface honestly. Temp copy always cleaned up.
     func startIDSignInstall(_ fileURL: URL, extensionChoice: String) async {
+        // Custom v35: warn BEFORE installing over ourselves and
+        // offer auto-exit once submitted; previously the only
+        // hint came after the 90s watchdog, so it looked hung.
+        let scopedPeek = fileURL.startAccessingSecurityScopedResource()
+        let targetBundleID = LCCertSignIPAPeek.peek(fileURL)?.bundleID ?? ""
+        if scopedPeek { fileURL.stopAccessingSecurityScopedResource() }
+        if !targetBundleID.isEmpty && targetBundleID == Bundle.main.bundleIdentifier {
+            idSelfInstallPending = (url: fileURL, extensionChoice: extensionChoice)
+            showIDSelfInstallPrompt = true
+            return
+        }
+        await runIDSignInstall(fileURL, extensionChoice: extensionChoice, autoExitWhenSubmitted: false)
+    }
+
+    func consumePendingContainerInstall() {
+        guard sharedModel.selectedTab == .apps,
+              let url = sharedModel.pendingContainerInstallURL else { return }
+        sharedModel.pendingContainerInstallURL = nil
+        Task { await installFromUrl(urlStr: url.absoluteString) }
+    }
+
+    func runIDSignInstall(_ fileURL: URL, extensionChoice: String, autoExitWhenSubmitted: Bool) async {
         installprogressVisible = true
         installProgressPercentage = 0
         defer {
@@ -1073,18 +1124,19 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             return
         }
         defer { try? FileManager.default.removeItem(at: destination) }
-        // Custom v33: installing over the running LC itself —
-        // iOS only finishes replacing it after LC exits, and the
-        // completion callback never arrives (spinner hang).
-        let scopedPeek = fileURL.startAccessingSecurityScopedResource()
-        let targetBundleID = LCCertSignIPAPeek.peek(fileURL)?.bundleID ?? ""
-        if scopedPeek { fileURL.stopAccessingSecurityScopedResource() }
-        let isSelfOverwrite = !targetBundleID.isEmpty && targetBundleID == Bundle.main.bundleIdentifier
+        let isSelfOverwrite = autoExitWhenSubmitted
+        var autoExitScheduled = false
         do {
             let submittedToSystem = try await LCSideStoreAppsClient.installIPA(
                 fileName: fileName, extensionChoice: extensionChoice) { value in
                 Task { @MainActor in
                     installProgressPercentage = Float(value)
+                    // Custom v35: submitted to installd — exit so
+                    // iOS can finish replacing us.
+                    if autoExitWhenSubmitted && value >= 0.98 && !autoExitScheduled {
+                        autoExitScheduled = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { exit(0) }
+                    }
                 }
             }
             if submittedToSystem || isSelfOverwrite {

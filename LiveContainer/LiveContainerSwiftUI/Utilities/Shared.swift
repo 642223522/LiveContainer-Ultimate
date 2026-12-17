@@ -58,6 +58,11 @@ struct LCPath {
 class SharedModel: ObservableObject {
     @Published var selectedTab: LCTabIdentifier = .apps
     @Published var deepLink: URL?
+    // Custom v35: cert-sign 安装到容器 hand-off. The cert tab
+    // parks the IPA here and switches tabs; the container page
+    // consumes it once mounted (notification timing raced the
+    // tab switch / result alert and the install never started).
+    @Published var pendingContainerInstallURL: URL?
     
     @Published var isHiddenAppUnlocked = false
     @Published var developerMode = false
