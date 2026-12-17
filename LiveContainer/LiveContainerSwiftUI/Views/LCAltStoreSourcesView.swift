@@ -210,6 +210,18 @@ final class AltStoreSourcesViewModel: ObservableObject {
         return nil
     }
 
+    // Custom v35: user drag-reorder, persisted; store home
+    // follows sources/githubRepos array order.
+    func moveSources(fromOffsets: IndexSet, toOffset: Int) {
+        sources.move(fromOffsets: fromOffsets, toOffset: toOffset)
+        persistSources()
+    }
+
+    func moveGitHubRepos(fromOffsets: IndexSet, toOffset: Int) {
+        githubRepos.move(fromOffsets: fromOffsets, toOffset: toOffset)
+        UserDefaults.standard.set(githubRepos, forKey: githubReposDefaultsKey)
+    }
+
     func removeGitHubRepo(_ repo: String) {
         githubRepos.removeAll { $0 == repo }
         githubHome[repo] = nil
@@ -1256,7 +1268,14 @@ private struct ManageSourcesSheet: View {
                         Text("不填令牌时，GitHub 按 IP 地址限流，每小时 60 次 API 请求，同一网络下的所有人共用这个配额。填了令牌后按你的账号算，每小时 5000 次。只读公开仓库的话，不勾选任何权限范围的令牌就够了。令牌只存在本机钥匙串。".loc)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Link(destination: URL(string: "https://github.com/settings/tokens/new?description=LiveContainer&scopes=")!) {
+                        // Custom v35: plain Button, not Link — a Link
+                        // inside a List row makes the whole card tap
+                        // open the browser.
+                        Button {
+                            if let url = URL(string: "https://github.com/settings/tokens/new?description=LiveContainer&scopes=") {
+                                UIApplication.shared.open(url)
+                            }
+                        } label: {
                             Label("在 GitHub 上创建令牌".loc, systemImage: "safari")
                                 .font(.callout)
                         }
@@ -1348,6 +1367,7 @@ private struct ManageSourcesSheet: View {
                                 }
                             }
                         }
+                        .onMove { viewModel.moveSources(fromOffsets: $0, toOffset: $1) }
                         ForEach(viewModel.githubRepos, id: \.self) { repo in
                             HStack(alignment: .top, spacing: 12) {
                                 Image(systemName: "chevron.left.forwardslash.chevron.right")
@@ -1374,6 +1394,7 @@ private struct ManageSourcesSheet: View {
                                 }
                             }
                         }
+                        .onMove { viewModel.moveGitHubRepos(fromOffsets: $0, toOffset: $1) }
                     }
                 } header: {
                     Text("lc.sources.manage.current".loc)
@@ -1420,6 +1441,9 @@ private struct ManageSourcesSheet: View {
                     Button("lc.common.close".loc) {
                         isPresented = false
                     }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    EditButton()
                 }
             }
         }
