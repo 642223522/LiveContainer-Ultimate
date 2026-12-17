@@ -1156,6 +1156,7 @@ private struct ManageSourcesSheet: View {
     @State private var githubQuotaText: String? = nil
     @State private var githubTokenBusy = false
     @State private var githubTokenError: String? = nil
+    @State private var githubTokenExpanded = false
 
     /// Gnoix's recommended sources (verified live 2026-12-14), shown in
     /// 热门推荐 only — tap 添加 to subscribe. Flycast omitted (404 dead).
@@ -1231,14 +1232,27 @@ private struct ManageSourcesSheet: View {
 
                     // Custom v26: GitHub token (rate-limit quota).
                     VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Label("GitHub 令牌".loc, systemImage: "key")
-                                .font(.headline)
-                            Spacer()
-                            Text(githubTokenSaved ? "已填写".loc : "未填写令牌".loc)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                        // Custom v35: whole token block collapsible;
+                        // borderless styles below keep each button's
+                        // hit area separate inside the List row.
+                        Button {
+                            withAnimation { githubTokenExpanded.toggle() }
+                        } label: {
+                            HStack {
+                                Label("GitHub 令牌".loc, systemImage: "key")
+                                    .font(.headline)
+                                Spacer()
+                                Text(githubTokenSaved ? "已填写".loc : "未填写令牌".loc)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Image(systemName: githubTokenExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.borderless)
+                        if githubTokenExpanded {
                         Text("不填令牌时，GitHub 按 IP 地址限流，每小时 60 次 API 请求，同一网络下的所有人共用这个配额。填了令牌后按你的账号算，每小时 5000 次。只读公开仓库的话，不勾选任何权限范围的令牌就够了。令牌只存在本机钥匙串。".loc)
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -1246,6 +1260,7 @@ private struct ManageSourcesSheet: View {
                             Label("在 GitHub 上创建令牌".loc, systemImage: "safari")
                                 .font(.callout)
                         }
+                        .buttonStyle(.borderless)
                         SecureField("ghp_…", text: $githubTokenValue)
                             .autocapitalization(.none)
                             .disableAutocorrection(true)
@@ -1275,6 +1290,7 @@ private struct ManageSourcesSheet: View {
                             Button("查看当前配额".loc) {
                                 refreshGitHubQuota()
                             }
+                            .buttonStyle(.borderless)
                             .font(.callout)
                             .disabled(githubTokenBusy)
                         }
@@ -1287,6 +1303,7 @@ private struct ManageSourcesSheet: View {
                             Text(githubTokenError)
                                 .font(.caption)
                                 .foregroundStyle(.red)
+                        }
                         }
                     }
                     .padding(.vertical, 4)
