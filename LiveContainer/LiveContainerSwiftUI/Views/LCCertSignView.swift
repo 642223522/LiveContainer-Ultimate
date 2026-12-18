@@ -902,13 +902,17 @@ final class LCCertSignModel: ObservableObject {
         // files inside Documents/Inbox, so the kept copy in
         // 「应用」 is safe. Same install path as container
         // 通过 IPA 文件安装.
-        DataManager.shared.model.pendingContainerInstallURL = url
-        DataManager.shared.model.selectedTab = .apps
+        // Custom v37: delete-after-install must wait for the
+        // install to FINISH — v36 direct-install reads this
+        // original, and the old fixed 3s timer could delete it
+        // mid-unzip on a large IPA. Completion hook instead.
         if globalDeleteAfterInstall {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                self.deleteOutput(output)
+            DataManager.shared.model.pendingContainerInstallCompletion = { [weak self] in
+                Task { @MainActor in self?.deleteOutput(output) }
             }
         }
+        DataManager.shared.model.pendingContainerInstallURL = url
+        DataManager.shared.model.selectedTab = .apps
     }
 
     func shareOutput(_ output: LCCertSignOutput) {
@@ -956,33 +960,36 @@ struct LCCertSignView: View {
     var body: some View {
         NavigationView {
             VStack(spacing: 0) {
-                // Custom v35: fixed top toolbar capsule like the
-                // container tab （商店/列表/+), 项目/应用/设置/+ in
-                // one row — not a floating overlay, never covers
-                // the section title.
-                // Custom v36: pill hugs the right edge in every
-                // screen form (foldable inner/outer, split);
-                // no + outside 项目， so 设置/应用 pill is
-                // narrower but stays right-aligned.
                 HStack(spacing: 12) {
                     Text("证书签名")
                         .font(.headline)
                     Spacer(minLength: 0)
-                    toolbarPill
                 }
-                .frame(maxWidth: .infinity, alignment: .trailing)
                 .padding(.leading, 20)
                 .padding(.trailing, 16)
                 .padding(.vertical, 8)
-                Group {
-                    switch model.section {
-                    case .projects:
-                        projectsList
-                    case .apps:
-                        appsList
-                    case .settings:
-                        LCCertSignSettingsView(model: model)
+                // Custom v37: toolbar is a VERTICAL glass capsule
+                // on the right edge, like the 模块 page capsule
+                // (user ask). The horizontal top pill didn't
+                // right-align on the narrow outer screen and
+                // 项目/应用 wrapped vertically. Trailing space is
+                // reserved in layout, so it never covers content
+                // in any screen form (inner/outer/split).
+                HStack(alignment: .top, spacing: 0) {
+                    Group {
+                        switch model.section {
+                        case .projects:
+                            projectsList
+                        case .apps:
+                            appsList
+                        case .settings:
+                            LCCertSignSettingsView(model: model)
+                        }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    toolbarPill
+                        .padding(.trailing, 10)
+                        .padding(.top, 4)
                 }
             }
             .navigationBarHidden(true)
@@ -1035,21 +1042,23 @@ struct LCCertSignView: View {
         .navigationViewStyle(StackNavigationViewStyle())
     }
 
-    /// Top toolbar capsule （项目/应用/设置/+), container-style.
+    /// Vertical toolbar capsule （项目/应用/设置/+), right edge,
+    /// glass like the 模块 page capsule. No + outside 项目.
     private var toolbarPill: some View {
-        HStack(spacing: 4) {
+        VStack(spacing: 4) {
             ForEach(LCCertSignModel.Section.allCases, id: \.self) { section in
                 Button {
                     model.section = section
                 } label: {
-                    HStack(spacing: 4) {
+                    VStack(spacing: 2) {
                         Image(systemName: section.icon)
-                            .font(.system(size: 14))
+                            .font(.system(size: 16))
                         Text(section.rawValue)
-                            .font(.system(size: 13))
+                            .font(.system(size: 11))
+                            .lineLimit(1)
+                            .fixedSize()
                     }
-                    .padding(.horizontal, 12)
-                    .frame(height: 36)
+                    .frame(width: 52, height: 52)
                     .foregroundStyle(model.section == section ? Color.white : Color.primary)
                     .background(
                         Capsule().fill(model.section == section
@@ -1064,8 +1073,8 @@ struct LCCertSignView: View {
                     choosingIPA = true
                 } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 15, weight: .semibold))
-                        .frame(width: 36, height: 36)
+                        .font(.system(size: 17, weight: .semibold))
+                        .frame(width: 52, height: 52)
                         .foregroundStyle(Color.primary)
                 }
                 .buttonStyle(.plain)
@@ -1073,8 +1082,6 @@ struct LCCertSignView: View {
             }
         }
         .padding(5)
-        // Custom v36: glass capsule like the container tab
-        // toolbar （商店/列表/+), not a flat gray fill.
         .modifier(LCCertSignGlassCapsule())
     }
 
@@ -1085,7 +1092,7 @@ struct LCCertSignView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("还没有项目")
                             .foregroundStyle(.secondary)
-                        Text("点右上角 + 导入 IPA，或者在商店下载完成后选「移动到p12签名」。导入的项目会保留着，重开软件还在。")
+                        Text("点右边 + 导入 IPA，或者在商店下载完成后选「移动到p12签名」。导入的项目会保留着，重开软件还在。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -1641,7 +1648,8 @@ struct LCCertSignSettingsView: View {
     @State private var certName: String = ""
     @State private var errorMessage: String? = nil
     @State private var choosingDeb = false
-    @State private var certBlockExpanded = true
+    // Custom v37: default collapsed (user ask).
+    @State private var certBlockExpanded = false
 
     var body: some View {
         List {

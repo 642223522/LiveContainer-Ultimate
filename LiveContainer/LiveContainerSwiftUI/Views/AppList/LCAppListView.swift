@@ -1098,7 +1098,12 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         guard sharedModel.selectedTab == .apps,
               let url = sharedModel.pendingContainerInstallURL else { return }
         sharedModel.pendingContainerInstallURL = nil
-        Task { await installFromUrl(urlStr: url.absoluteString) }
+        let completion = sharedModel.pendingContainerInstallCompletion
+        sharedModel.pendingContainerInstallCompletion = nil
+        Task {
+            await installFromUrl(urlStr: url.absoluteString)
+            completion?()
+        }
     }
 
     func runIDSignInstall(_ fileURL: URL, extensionChoice: String, autoExitWhenSubmitted: Bool) async {

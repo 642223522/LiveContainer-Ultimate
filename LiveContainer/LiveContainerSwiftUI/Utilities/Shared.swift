@@ -63,6 +63,10 @@ class SharedModel: ObservableObject {
     // consumes it once mounted (notification timing raced the
     // tab switch / result alert and the install never started).
     @Published var pendingContainerInstallURL: URL?
+    // Custom v37: run after the pending container install
+    // finishes (cert-sign 安装后自动删除 waits for completion
+    // instead of a timer that could delete the source mid-unzip).
+    var pendingContainerInstallCompletion: (() -> Void)?
     
     @Published var isHiddenAppUnlocked = false
     @Published var developerMode = false
